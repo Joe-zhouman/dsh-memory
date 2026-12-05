@@ -1,0 +1,44 @@
+{
+  "name": "dsh-memory",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Per-workspace file-based long-term memory for DeepSeek Harness: one markdown store at <workdir>/.agents/memory (or the checkout root with anchor: project), injected into each session as a message, with the index caps (lines, bytes, total tokens, per-line tokens) enforced by a write guard plus a tokenizer-backed pre-execute gate.",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "agent-memory",
+    "long-term-memory"
+  ],
+  "author": "Joe-zhouman",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Joe-zhouman/dsh-memory.git"
+  },
+  "homepage": "https://github.com/Joe-zhouman/dsh-memory#readme",
+  "bugs": {
+    "url": "https://github.com/Joe-zhouman/dsh-memory/issues"
+  },
+  "main": "./index.js",
+  "exports": {
+    ".": { "default": "./index.js" },
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" }
+  },
+  "files": [
+    "index.js",
+    "src",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node test/all.mjs"
+  },
+  "license": "MIT"
+}
