@@ -66,11 +66,17 @@ function mount(config) {
  * @param {Function} listener - registered pre-step listener.
  * @param {object} session - session stand-in.
  * @param {object[]} [messages] - the messages this step claimed.
+ * @param {{ turn: number, step: number }} [position] - the step being proposed.
  * @returns {Promise<object>} the decision the loop would receive.
  */
-async function step(listener, session, messages = [{ role: 'user', content: [], source: { kind: 'user' } }]) {
+async function step(
+  listener,
+  session,
+  messages = [{ role: 'user', content: [], source: { kind: 'user' } }],
+  position = { turn: 1, step: 1 },
+) {
   const decision = { kind: 'enter', messages }
-  return listener({ agent: { session }, signal: new AbortController().signal }, async () => decision)
+  return listener({ agent: { session }, messages, ...position, signal: new AbortController().signal }, async () => decision)
 }
 
 describe('mounting', () => {
@@ -214,7 +220,50 @@ describe('injection', () => {
     assert.equal(session.events.length, 0)
   })
 
-  it('appends nothing for a step that claimed no message', async () => {
+  it('refreshes the block on a tool continuation step, which claimed nothing', async () => {
+    const { listeners } = mount({})
+    const session = fakeSession(cwd)
+    const listener = listeners.get('agent/pre-step')
+
+    writeFileSync(indexPath, '- [a](a.md) — first\n')
+    await step(listener, session)
+    // A tool call in the same turn rewrote the index; the continuation step claims no
+    // user message but still issues a model request.
+    writeFileSync(indexPath, '- [a](a.md) — first\n- [second](second.md) — second\n')
+    await step(listener, session, [], { turn: 1, step: 2 })
+
+    assert.equal(memoryBlocks(session).length, 1)
+    assert.match(memoryBlocks(session)[0].content[0].text, /second\.md/)
+  })
+
+  it('retires older blocks a pre-replacement session still carries', async () => {
+    const { listeners } = mount({})
+    const session = fakeSession(cwd)
+    const listener = listeners.get('agent/pre-step')
+    const legacy = (id) => ({
+      id,
+      role: 'user',
+      content: [{ type: 'text', text: `legacy block ${id}` }],
+      source: { kind: 'memory', indexPath, digest: id, revision: 3 },
+    })
+    session.append('user/message', legacy('old-a'), { surfaceOp: 'append' })
+    session.append('user/message', { id: 'turn', role: 'user', content: [{ type: 'text', text: 'a real turn' }], source: { kind: 'user' } }, { surfaceOp: 'append' })
+    session.append('user/message', legacy('old-b'), { surfaceOp: 'append' })
+    writeFileSync(indexPath, '- [a](a.md) — current\n')
+
+    await step(listener, session)
+
+    const visible = memoryBlocks(session)
+    assert.equal(visible.length, 1)
+    assert.match(visible[0].content[0].text, /current/)
+    const retirements = session.events.filter((event) => event.type === 'system/message'
+      && event.data.message.content.length === 0)
+    assert.equal(retirements.length, 1, 'one older block shadowed')
+    assert.ok(session.events.some((event) => event.type === 'user/message' && event.data.id === 'turn'),
+      'the conversation between the blocks is untouched')
+  })
+
+  it('appends nothing for a first step that claimed no message', async () => {
     const { listeners } = mount({})
     const session = fakeSession(cwd)
     await step(listeners.get('agent/pre-step'), session, [])

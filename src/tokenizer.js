@@ -90,6 +90,44 @@ export function effectiveTokenLimits(config) {
   return { lineTokenCap: 0, totalTokenCap: 0, reason: problem }
 }
 
+/** A text that exercises the load without depending on the tokenizer's vocabulary. */
+const PROBE_TEXT = 'probe'
+
+/**
+ * Prove the configured tokenizer works, once, and downgrade the caps if it does not.
+ *
+ * Existence is not evidence: the interpreter may lack the `tokenizers` package and the
+ * file may be a truncated download. The plugin would then advertise two limits that every
+ * write fails to apply, which is worse than advertising none. One real count of a tiny
+ * text is the whole check; its cost is the tokenizer load the first real write would pay
+ * anyway.
+ *
+ * A failure mutates `limits` (and the gate's config, when given) so the rules text, the
+ * gate, and the log all agree from that point on.
+ *
+ * @param {import('./config.js').ResolvedConfig} config - resolved configuration.
+ * @param {{ lineTokenCap: number, totalTokenCap: number, reason: string | undefined }} limits -
+ *   limits to downgrade in place; `reason` records why.
+ * @param {{ lineTokenCap: number, totalTokenCap: number }} [gateConfig] - gate configuration
+ *   carrying the same caps, downgraded with them.
+ * @param {TokenCounter} [count] - counter override for tests.
+ * @returns {Promise<void>} resolves once the caps are known to hold or have been dropped.
+ */
+export async function verifyTokenizer(config, limits, gateConfig, count = createTokenCounter(config)) {
+  try {
+    await count([PROBE_TEXT])
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    limits.lineTokenCap = 0
+    limits.totalTokenCap = 0
+    limits.reason = reason
+    if (gateConfig !== undefined) {
+      gateConfig.lineTokenCap = 0
+      gateConfig.totalTokenCap = 0
+    }
+  }
+}
+
 /**
  * Build the counter for one plugin instance.
  *

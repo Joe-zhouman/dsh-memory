@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { after, before, describe, it } from 'node:test'
 import { resolveConfig } from '../src/config.js'
 import { createTokenGate } from '../src/token-gate.js'
-import { effectiveTokenLimits } from '../src/tokenizer.js'
+import { effectiveTokenLimits, verifyTokenizer } from '../src/tokenizer.js'
 
 const sandbox = mkdtempSync(join(tmpdir(), 'dsh-memory-token-'))
 after(() => rmSync(sandbox, { recursive: true, force: true }))
@@ -213,6 +213,30 @@ describe('the caps a deployment can enforce', () => {
       effectiveTokenLimits(resolveConfig({ lineTokenCap: 0, totalTokenCap: 0 })),
       { lineTokenCap: 0, totalTokenCap: 0, reason: undefined },
     )
+  })
+})
+
+describe('proving the tokenizer with one real count', () => {
+  const limits = () => ({ lineTokenCap: 40, totalTokenCap: 3000, reason: undefined })
+
+  it('keeps both caps when the count succeeds', async () => {
+    const budget = limits()
+    const gate = { lineTokenCap: 40, totalTokenCap: 3000 }
+    await verifyTokenizer(resolveConfig({}), budget, gate, async () => [{ counts: [1], total: 1 }])
+    assert.deepEqual(budget, { lineTokenCap: 40, totalTokenCap: 3000, reason: undefined })
+    assert.deepEqual(gate, { lineTokenCap: 40, totalTokenCap: 3000 })
+  })
+
+  it('drops both caps, and the gate, when the count fails', async () => {
+    const budget = limits()
+    const gate = { lineTokenCap: 40, totalTokenCap: 3000 }
+    await verifyTokenizer(resolveConfig({}), budget, gate, async () => {
+      throw new Error('tokenizers unavailable: no module named tokenizers')
+    })
+    assert.equal(budget.lineTokenCap, 0)
+    assert.equal(budget.totalTokenCap, 0)
+    assert.match(budget.reason, /tokenizers unavailable/)
+    assert.deepEqual(gate, { lineTokenCap: 0, totalTokenCap: 0 })
   })
 })
 

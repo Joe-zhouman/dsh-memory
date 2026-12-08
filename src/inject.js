@@ -48,68 +48,68 @@ export function memoryMessage(text, meta) {
 }
 
 /**
- * The digest of the newest memory block this session still holds, if any.
+ * The digests of every memory block this session would send, oldest first.
  *
  * Read from derived history rather than the raw log: derived history is what the model
  * will actually see, so a block removed by compaction stops counting and is sent again,
  * while one inherited by a fork keeps counting. `deriveMessages()` is the supported read
- * for this (`eventAt`/`snapshotEvents` are deprecated for new callers).
+ * for this. More than one entry means the session predates the replacement policy (or a
+ * write commit was interrupted), and every block but the newest has to be retired.
  *
  * @param {object} session - dsh Session.
- * @returns {string | undefined} the newest digest, or undefined when none is visible.
+ * @returns {string[]} one digest per visible memory block, oldest first.
  */
-export function visibleMemoryDigest(session) {
+export function visibleMemoryBlocks(session) {
   let messages
   try {
     messages = session.deriveMessages()
   } catch {
-    return undefined
+    return []
   }
-  if (!Array.isArray(messages)) return undefined
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const source = messages[index]?.source
+  if (!Array.isArray(messages)) return []
+  const digests = []
+  for (const message of messages) {
+    const source = message?.source
     if (source?.kind !== SOURCE_KIND) continue
-    return typeof source.digest === 'string' ? source.digest : ''
+    digests.push(typeof source.digest === 'string' ? source.digest : '')
   }
-  return undefined
+  return digests
 }
 
 /**
- * The newest memory block still on the model-visible surface, with the sequence number
- * a replacement needs.
+ * Every memory block still on the model-visible surface, with the sequence numbers a
+ * replacement or retirement needs.
  *
- * This reads the log, so it runs only when a block actually changed, not on every step:
- * {@link visibleMemoryDigest} answers the cheap "is the model already holding this?"
- * question first. A block shadowed by compaction is absent from `surface.nodes` and is
- * therefore not a replacement target — the caller appends instead.
+ * This reads the log, so the caller asks {@link visibleMemoryBlocks} first: only a changed
+ * block or an already-duplicated session gets here. A block shadowed by compaction is
+ * absent from `surface.nodes` and is therefore not a target — the caller appends instead.
  *
  * @param {object} session - dsh Session.
- * @returns {{ seq: number, digest: string } | undefined} the node, or undefined.
+ * @returns {{ seq: number, digest: string }[]} the nodes, oldest first.
  */
-export function visibleMemoryNode(session) {
+export function visibleMemoryNodes(session) {
   let nodes
   let events
   try {
     nodes = session.surface?.nodes
     events = session.snapshotEvents?.()
   } catch {
-    return undefined
+    return []
   }
-  if (!Array.isArray(nodes) || !Array.isArray(events)) return undefined
-  for (let index = nodes.length - 1; index >= 0; index--) {
-    const seq = nodes[index]
+  if (!Array.isArray(nodes) || !Array.isArray(events)) return []
+  const found = []
+  for (const seq of nodes) {
     const event = events[seq]
     if (event?.type !== 'user/message') continue
     const source = event.data?.source
     if (source?.kind !== SOURCE_KIND) continue
-    return { seq, digest: typeof source.digest === 'string' ? source.digest : '' }
+    found.push({ seq, digest: typeof source.digest === 'string' ? source.digest : '' })
   }
-  return undefined
+  return found
 }
 
 /**
- * Put one block in front of the model, replacing the session's previous block when there
- * is one.
+ * Put one block in front of the model as the session's only block.
  *
  * The replacement is the whole point: appending the new block leaves the old one in
  * derived history, so a corrected or retracted fact keeps reaching the model for the rest
@@ -118,21 +118,60 @@ export function visibleMemoryNode(session) {
  * surface splices the node at the shadowed node's position, so the block stays where it
  * was first injected rather than drifting to the tail.
  *
+ * A session that already carries several blocks (written before this policy, or by a
+ * build that appended) cannot be fixed by replacing the newest one alone: the older
+ * copies stay visible and keep asserting stale facts. Each of them is retired in place,
+ * and the newest becomes the carrier.
+ *
  * `sourceEventSeqs` must cover every shadowed node, which for a single-node replacement
  * is that node alone.
  *
  * @param {object} session - dsh Session.
  * @param {object} message - the block built by {@link memoryMessage}.
- * @returns {object} the appended event.
+ * @param {{ turn: number, step: number }} position - the step this commit belongs to.
+ * @returns {object} the committed event carrying the block.
  */
-export function appendMemoryBlock(session, message) {
-  const previous = visibleMemoryNode(session)
-  return session.append('user/message', message, previous === undefined
-    ? { surfaceOp: 'append' }
-    : {
-      surfaceOp: { op: 'replace', startSeq: previous.seq, endSeq: previous.seq },
-      sourceEventSeqs: [previous.seq],
-    })
+export function publishBlock(session, message, position) {
+  const nodes = visibleMemoryNodes(session)
+  if (nodes.length === 0) return session.append('user/message', message, { surfaceOp: 'append' })
+  const carrier = nodes[nodes.length - 1]
+  for (const stale of nodes.slice(0, -1)) retireBlock(session, stale.seq, position)
+  return session.append('user/message', message, {
+    surfaceOp: { op: 'replace', startSeq: carrier.seq, endSeq: carrier.seq },
+    sourceEventSeqs: [carrier.seq],
+  })
+}
+
+/**
+ * Shadow one stale memory block with a node that derives to no message.
+ *
+ * A pointer line cannot be left out of the transcript any other way: the surface has no
+ * delete operation, only "replace this range with that node", so the retirement node has
+ * to be one that contributes nothing. dsh derives an empty `system/message` to null
+ * (packages/core/session: "Empty system and developer nodes retain their surface
+ * positions without adding wire messages"), which is exactly that. The shadowed event
+ * stays in the log, and the retirement node stays on the surface without reaching a
+ * request.
+ *
+ * @param {object} session - dsh Session.
+ * @param {number} seq - surface node of the stale block.
+ * @param {{ turn: number, step: number }} position - the step this commit belongs to.
+ * @returns {void}
+ */
+function retireBlock(session, seq, position) {
+  session.append('system/message', {
+    turn: position.turn,
+    step: position.step,
+    message: {
+      id: randomUUID(),
+      role: 'system',
+      content: [],
+      source: { kind: SOURCE_KIND, retired: true },
+    },
+  }, {
+    surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq },
+    sourceEventSeqs: [seq],
+  })
 }
 
 /** Recursively freeze a plain object graph, as message creation in dsh does. */

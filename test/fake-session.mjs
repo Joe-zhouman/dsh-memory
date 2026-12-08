@@ -7,6 +7,10 @@
  * plugin relies on. Keeping one implementation here means the two suites cannot drift
  * into disagreeing about what a replacement does.
  *
+ * `deriveMessages` mirrors dsh's projection rule that matters to the plugin: an empty
+ * `system/message` contributes no message, which is how a retired block leaves the
+ * transcript while its event stays in the log.
+ *
  * @param {string} cwd - session working directory.
  * @param {{ origin?: 'subagent' }} [options] - session header facts.
  * @returns {{ header: object, surface: { nodes: number[] }, snapshotEvents: Function,
@@ -23,10 +27,10 @@ export function fakeSession(cwd, options = {}) {
       return { nodes: [...nodes], replaceGeneration: 0, contentGeneration: 0 }
     },
     snapshotEvents: () => events.slice(),
-    deriveMessages: () => nodes.map((seq) => events[seq].data),
+    deriveMessages: () => nodes.map((seq) => derive(events[seq])).filter((message) => message !== null),
     append(type, data, intent) {
       const seq = events.length
-      events.push({ type, seq, data, ...intent })
+      events.push({ type, seq, time: seq, data, ...intent })
       const op = intent?.surfaceOp
       if (op === 'append') {
         nodes.push(seq)
@@ -40,6 +44,19 @@ export function fakeSession(cwd, options = {}) {
       return events[seq]
     },
   }
+}
+
+/**
+ * Project one event the way `deriveEventMessage` does, for the types the plugin writes.
+ * @param {object} event - logged event.
+ * @returns {object | null} the derived message, or null when it contributes none.
+ */
+function derive(event) {
+  if (event.type === 'user/message') return event.data
+  if (event.type === 'system/message' || event.type === 'developer/message') {
+    return event.data.message.content.length === 0 ? null : event.data.message
+  }
+  return event.data?.message ?? null
 }
 
 /**

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { resolveConfig } from '../src/config.js'
 import { truncateForPrompt, memoryBlock, RULES_REVISION } from '../src/rules.js'
-import { digestOf, memoryMessage, visibleMemoryDigest, SOURCE_KIND } from '../src/inject.js'
+import { digestOf, memoryMessage, visibleMemoryBlocks, SOURCE_KIND } from '../src/inject.js'
 import { countLines, readIndex } from '../src/index-file.js'
 
 describe('resolveConfig', () => {
@@ -227,21 +227,29 @@ describe('memoryMessage', () => {
     assert.notEqual(digestOf('a'), digestOf('b'))
   })
 
-  it('reads the newest visible digest from derived history', () => {
+  it('reads every visible digest from derived history, oldest first', () => {
     const message = memoryMessage('body', { indexPath: 'L:/x/MEMORY.md', digest: 'abc', revision: 1 })
-    const session = { deriveMessages: () => [{ role: 'user', source: { kind: 'user' } }, message] }
-    assert.equal(visibleMemoryDigest(session), 'abc')
+    const second = memoryMessage('newer', { indexPath: 'L:/x/MEMORY.md', digest: 'def', revision: 1 })
+    const session = {
+      deriveMessages: () => [
+        { role: 'user', source: { kind: 'user' } },
+        message,
+        { role: 'user', source: { kind: 'user' } },
+        second,
+      ],
+    }
+    assert.deepEqual(visibleMemoryBlocks(session), ['abc', 'def'])
   })
 
-  it('reports no digest when compaction removed the block', () => {
+  it('reports no blocks when compaction removed them', () => {
     const session = { deriveMessages: () => [{ role: 'user', source: { kind: 'user' } }] }
-    assert.equal(visibleMemoryDigest(session), undefined)
+    assert.deepEqual(visibleMemoryBlocks(session), [])
   })
 
-  it('reports no digest when history cannot be read at all', () => {
-    assert.equal(visibleMemoryDigest({ deriveMessages() { throw new Error('boom') } }), undefined)
-    assert.equal(visibleMemoryDigest({}), undefined)
-    assert.equal(visibleMemoryDigest({ deriveMessages: () => undefined }), undefined)
+  it('reports no blocks when history cannot be read at all', () => {
+    assert.deepEqual(visibleMemoryBlocks({ deriveMessages() { throw new Error('boom') } }), [])
+    assert.deepEqual(visibleMemoryBlocks({}), [])
+    assert.deepEqual(visibleMemoryBlocks({ deriveMessages: () => undefined }), [])
   })
 })
 

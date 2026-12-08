@@ -31,10 +31,10 @@ import { join } from 'node:path'
 import { resolveConfig } from './src/config.js'
 import { locate } from './src/store.js'
 import { RULES_REVISION, memoryBlock } from './src/rules.js'
-import { digestOf, memoryMessage, visibleMemoryDigest, appendMemoryBlock } from './src/inject.js'
+import { digestOf, memoryMessage, publishBlock, visibleMemoryBlocks } from './src/inject.js'
 import { createGuard, cwdOf } from './src/guard.js'
 import { createTokenGate } from './src/token-gate.js'
-import { effectiveTokenLimits } from './src/tokenizer.js'
+import { effectiveTokenLimits, verifyTokenizer } from './src/tokenizer.js'
 import { readIndex } from './src/index-file.js'
 
 /** Bundle id, as the profile's cordis row names it. */
@@ -82,20 +82,17 @@ export function apply(ctx, config) {
 
   ctx.tools.guard(createGuard(resolved, services))
 
-  // The token caps are only worth advertising when this deployment can measure them. The
-  // decision is made once, at mount: a missing interpreter turns both caps off for the
-  // gate and for the rules text, and is reported here rather than on every write.
+  // The token caps are only worth advertising when this deployment can measure them. A
+  // path that exists is not enough: a Python without `tokenizers` or a tokenizer file that
+  // will not load passes an existence check and then fails every count, leaving the model
+  // with limits nothing applies. One real count decides, and the answer is cached for the
+  // process.
   const limits = effectiveTokenLimits(resolved)
-  reportLimits(ctx, resolved, limits)
-
-  // The line token cap needs a tokenizer process, which the synchronous guard API cannot
-  // await without freezing the host. It runs on the pre-execute waterfall instead, after
-  // every other policy has allowed the call, and denies by its own full-content check.
-  const tokenGate = createTokenGate(
-    { ...resolved, lineTokenCap: limits.lineTokenCap, totalTokenCap: limits.totalTokenCap },
-    services,
-    tokenWarnings(ctx),
-  )
+  const gateConfig = { ...resolved }
+  const tokenGate = createTokenGate(gateConfig, services, tokenWarnings(ctx))
+  const verified = limits.lineTokenCap > 0 || limits.totalTokenCap > 0
+    ? verifyTokenizer(resolved, limits, gateConfig).then(() => reportLimits(ctx, resolved, limits))
+    : Promise.resolve(reportLimits(ctx, resolved, limits))
   ctx.on('tools/pre-execute', async (exec, next) => {
     const decision = await next()
     if (decision?.kind !== 'allow') return decision
@@ -105,14 +102,16 @@ export function apply(ctx, config) {
 
   ctx.on('agent/pre-step', async (payload, next) => {
     const decision = await next()
-    // Only a step that actually runs can carry the block; a rejected one owns no turn,
-    // and a step that claimed nothing would leave a stray event inside a turn that ends
-    // without a request.
+    // Only a step that actually runs can carry the block. A rejected decision owns no
+    // turn, and a first step that claimed nothing ends the turn without a request — but a
+    // later step with nothing claimed is a tool continuation, which does issue one, so the
+    // block has to be refreshed there too.
     if (decision?.kind !== 'enter' || !Array.isArray(decision.messages)) return decision
-    if (decision.messages.length === 0) return decision
+    if (payload?.step === 1 && decision.messages.length === 0) return decision
     if (payload?.signal?.aborted === true) return decision
     try {
-      publishMemory(payload.agent, resolved, services, limits)
+      await verified
+      publishMemory(payload.agent, resolved, services, limits, { turn: payload.turn, step: payload.step })
     } catch (error) {
       reportOnce(ctx, error)
     }
@@ -124,7 +123,7 @@ export function apply(ctx, config) {
  * Put the current block in front of this session's model, or leave the session alone when
  * it already holds exactly that block.
  *
- * The block is appended here rather than returned in the step's messages because only a
+ * The block is committed here rather than returned in the step's messages because only a
  * commit made here can choose a surface operation: the loop appends every returned
  * message, which would leave the previous block in derived history.
  *
@@ -132,9 +131,10 @@ export function apply(ctx, config) {
  * @param {import('./src/config.js').ResolvedConfig} config - resolved configuration.
  * @param {{ workingDirectory: object | undefined }} services - optional live services.
  * @param {{ lineTokenCap: number, totalTokenCap: number }} limits - enforced token caps.
+ * @param {{ turn: number, step: number }} position - the step this commit belongs to.
  * @returns {void}
  */
-function publishMemory(agent, config, services, limits) {
+function publishMemory(agent, config, services, limits, position) {
   const session = agent?.session
   if (session === undefined || session === null) return
   // A subagent works for one task in one scope; the parent's memory is not its context.
@@ -147,8 +147,13 @@ function publishMemory(agent, config, services, limits) {
   const index = readIndex(store.index, config.maxIndexBytes)
   const text = memoryBlock({ store, config, index, limits })
   const digest = digestOf(text)
-  if (visibleMemoryDigest(session) === digest) return
-  appendMemoryBlock(session, memoryMessage(text, { indexPath: store.index, digest, revision: RULES_REVISION }))
+  // Exactly one block, already this one: nothing to do, and no log read. More than one is
+  // a session from before the replacement policy; the extra blocks still have to go even
+  // when the newest is already current.
+  const visible = visibleMemoryBlocks(session)
+  if (visible.length === 1 && visible[0] === digest) return
+  const message = memoryMessage(text, { indexPath: store.index, digest, revision: RULES_REVISION })
+  publishBlock(session, message, position)
 }
 
 /**

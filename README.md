@@ -61,8 +61,8 @@ tokenizer 环境是可选的（`scripts/setup-tokenizer.ps1`）：解释器与 t
 | `maxIndexBytes` | `1048576` | 单次最多读索引多少字节，防止误指向巨型文件 |
 | `lineTokenCap` | `40` | 索引单行 token 上限（GLM-5.3 tokenizer 口径）；0 关闭 |
 | `totalTokenCap` | `3000` | 索引总量 token 上限（整段计数）；0 关闭 |
-| `tokenizerPython` | 空 | 跑计数的解释器，**必须由 profile 填**；空 = token 两项上限关闭 |
-| `tokenizerFile` | 空 | 计数加载的 tokenizer.json，**必须由 profile 填**；空 = token 两项上限关闭 |
+| `tokenizerPython` | 空 | 跑计数的解释器，**必须由 profile 填**；空或计数失败 = token 两项上限关闭 |
+| `tokenizerFile` | 空 | 计数加载的 tokenizer.json，**必须由 profile 填**；空或计数失败 = token 两项上限关闭 |
 | `injectIndex` | `true` | 不注入索引正文时，仍给出索引文件的绝对路径让模型自己读 |
 | `injectSubagents` | `false` | 子会话是否也拿记忆块 |
 | `createStore` | `true` | 库不存在时创建目录与 `.gitignore` |
@@ -103,9 +103,13 @@ token 数来自真 tokenizer（`src/token-count.py` 载入 `tokenizerFile`），
 
 计数环境（`tokenizerPython`）只需要 `tokenizers` 一个包；升级它之前先用 `scripts/setup-tokenizer.ps1 -Check` 复验一次（换了 tokenizer 文件要一起验）。
 
+**启用与否由一次真实计数决定，不由路径存在决定。** 启动时插件会拿一段极短文本跑一次 `token-count.py`：解释器缺 `tokenizers`、文件下载不全、JSON 损坏，都会让这次计数失败，于是两项 token 上限关闭、启动日志写出原因，注入文本也不再宣称它们。路径都在但计数失败是最坏的一种情况——模型被告知有预算，而每次写入都 fail-open 放行。
+
 ## 模型看到什么
 
-记忆块是一条持久 user 消息，来源类型 `memory`，带索引正文的摘要（digest）。**索引变化时，新块以 surface replacement 顶掉旧块**（`surfaceOp: { op: 'replace', startSeq, endSeq }`）：日志里每个版本都在，回放 / 恢复 / fork 都能重建，但 `deriveMessages()` 只派生出一块，所以后续请求里不会同时出现「旧索引 + 新索引」。没有这一步时，被改掉或删掉的那条事实会继续随旧块进入每一次请求——这正是这个插件最初要修的问题。
+记忆块是一条持久 user 消息，来源类型 `memory`，带索引正文的摘要（digest）。**索引变化时，新块以 surface replacement 顶掉旧块**（`surfaceOp: { op: 'replace', startSeq, endSeq }`）：日志里每个版本都在，回放 / 恢复 / fork 都能重建，但 `deriveMessages()` 只派生出一块，所以后续请求里不会同时出现「旧索引 + 新索引」。没有这一步时，被改掉或删掉的那条事实会继续随旧块进入每一次请求。
+
+刷新发生在 `agent/pre-step`，包括**同一轮工具调用之后的续跑步**（那一步没有新入队消息，但仍会发起请求）。0.3.0 之前写坏的会话可能已经有两块以上，第一次接触时更早的块会就地退休：替换成一个空的 `system/message`，dsh 对空 system 节点不产生消息，于是它们从派生历史里消失，而对话本身与被遮蔽的原块都留在日志里。
 
 代价有两条，写在这里免得被当成 bug：替换节点保持它第一次注入的位置（通常在第 2 个节点附近），所以每次索引变化都会让该位置之后的 prompt 缓存失效；一次变化多一条日志事件。
 
@@ -185,8 +189,6 @@ rewrite that shrinks the index passes the size caps even while it is over them, 
 
 **压缩后可能漏一步。** 压缩把旧块带走后，要等到下一个 `pre-step` 才会补回；那一步的请求不带索引。
 
-**旧会话里已经累积的多块不会被追溯清理。** 0.3.0 之前产生的会话可能已经有两块以上；新代码只替换最新那块，更早的副本夹在真实对话之间，替换它们等于改写历史，只能等下一次压缩把它们带走。
-
 ## 卸载与回滚
 
 从 profile 的 `package.json` 删掉 `dependencies` 与 `dsh.profile.bundles` 里的两项，`pnpm install`，重启。**库不会被删**：笔记是这里唯一无法再生的东西，删不删由你决定。
@@ -216,7 +218,7 @@ rewrite that shrinks the index passes the size caps even while it is over them, 
 node test/all.mjs
 ```
 
-91 条（Node ≥ 20，不需要 dsh 源码树；找不到 vendored Cordis 时其中 2 条集成测试自动跳过，其余 89 条照跑）：配置兜底（含 token 配置与「0 = 关闭」）、锚点选择、项目根发现、路径身份、截断边界（含「正好 200 行且以换行结尾不算截断」）、护栏决议表（含 `insert` 逐行判定）、token 闸的逐行拒绝 / 整段总量单调 / fail-open 决议表、生效上限的判定与启动日志、注入去重、索引变化时就地替换且日志保留全部版本、压缩后补发，以及两条在 dsh 自带 Cordis 里真实挂载的集成测试：`agent/pre-step` 提交 waterfall 与 `tools/pre-execute` token 闸 waterfall（找不到 vendor 里的 Cordis 时会跳过）。
+95 条（Node ≥ 20，不需要 dsh 源码树；找不到 vendored Cordis 时其中 2 条集成测试自动跳过，其余 93 条照跑）：配置兜底（含 token 配置与「0 = 关闭」）、锚点选择、项目根发现、路径身份、截断边界（含「正好 200 行且以换行结尾不算截断」）、护栏决议表（含 `insert` 逐行判定）、token 闸的逐行拒绝 / 整段总量单调 / fail-open 决议表、生效上限与一次真实计数的验证、注入去重、索引变化时就地替换、工具续跑步的刷新、多块会话的退休且保留对话、压缩后补发，以及两条在 dsh 自带 Cordis 里真实挂载的集成测试：`agent/pre-step` 提交 waterfall 与 `tools/pre-execute` token 闸 waterfall（找不到 vendor 里的 Cordis 时会跳过）。
 
 ## 许可
 

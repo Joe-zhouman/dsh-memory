@@ -182,12 +182,18 @@ function Invoke-SmokeTest {
   $request = [ordered]@{ tokenizer = $TokenizerPath; texts = @("hello 世界", "a short memory hook") } | ConvertTo-Json -Compress
   $out = $request | & $Interpreter $helper
   if ($LASTEXITCODE -ne 0) { throw "token-count.py 计数失败（exit $LASTEXITCODE）：$($out -join ' ')" }
-  $counts = ($out -join '' | ConvertFrom-Json).counts
-  if (-not $counts -or $counts.Count -ne 2 -or $counts[0].Count -ne 1) {
+  # 助手返回 { texts: [{ counts: [...], total: n }, ...] }：逐行计数管单行预算，total 是整段成本。
+  $result = ($out -join '' | ConvertFrom-Json).texts
+  if (-not $result -or $result.Count -ne 2) {
     throw "token-count.py 返回的结构不对：$($out -join ' ')"
   }
-  if ($counts[0][0] -le 0) { throw "token 计数为 0，tokenizer 文件可能损坏" }
-  return $counts[0][0]
+  if (-not $result[0].counts -or $result[0].counts.Count -ne 1) {
+    throw "token-count.py 未返回逐行计数：$($out -join ' ')"
+  }
+  if ($result[0].counts[0] -le 0 -or $result[0].total -le 0) {
+    throw "token 计数为 0，tokenizer 文件可能损坏：$($out -join ' ')"
+  }
+  return $result[0].total
 }
 
 Write-Host '== dsh-memory tokenizer setup =='
