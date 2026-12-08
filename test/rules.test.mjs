@@ -17,8 +17,8 @@ describe('resolveConfig', () => {
     assert.equal(config.maxIndexBytes, 1048576)
     assert.equal(config.lineTokenCap, 40)
     assert.equal(config.totalTokenCap, 3000)
-    assert.match(config.tokenizerPython, /tokenizer[\\/]python\.exe$/)
-    assert.match(config.tokenizerFile, /tokenizer\.json$/)
+    assert.equal(config.tokenizerPython, '')
+    assert.equal(config.tokenizerFile, '')
     assert.equal(config.injectIndex, true)
     assert.equal(config.injectSubagents, false)
     assert.equal(config.createStore, true)
@@ -89,6 +89,20 @@ describe('truncateForPrompt', () => {
     assert.equal(result.truncated, true)
     assert.equal(result.text, '记忆索引')
   })
+
+  it('does not report truncation when an index ending in a newline exactly fills the line cap', () => {
+    const exact = Array.from({ length: 200 }, (_, i) => `- [note ${i}](n${i}.md) — hook`).join('\n') + '\n'
+    const result = truncateForPrompt(exact, 200, 25600)
+    assert.equal(result.truncated, false)
+    assert.equal(result.text, exact)
+  })
+
+  it('truncates the line after a full index that does not end in a newline', () => {
+    const exact = Array.from({ length: 201 }, (_, i) => `- [note ${i}](n${i}.md) — hook`).join('\n')
+    const result = truncateForPrompt(exact, 200, 25600)
+    assert.equal(result.truncated, true)
+    assert.equal(result.text.split('\n').length, 200)
+  })
 })
 
 describe('countLines', () => {
@@ -145,6 +159,20 @@ describe('memoryBlock', () => {
     assert.match(text, /40 tokens is a hard cap/)
     // The cap section names every cap this deployment enforces.
     assert.match(text, /200 lines \/ 25600 bytes \/ 3000 tokens overall \/ 40 tokens per line/)
+  })
+
+  it('claims only the token caps this deployment can enforce', () => {
+    const text = memoryBlock({
+      store, config,
+      index: { exists: false, text: '', bytes: 0, lines: 0, capped: false },
+      limits: { lineTokenCap: 0, totalTokenCap: 0 },
+    })
+    assert.match(text, /capped at\n200 lines \/ 25600 bytes\./)
+    assert.doesNotMatch(text, /tokens overall/)
+    assert.doesNotMatch(text, /tokens per line/)
+    assert.doesNotMatch(text, /hard cap/)
+    assert.doesNotMatch(text, /any line over the line cap/)
+    assert.match(text, /Keep it within 30 tokens, and let the note file hold the detail/)
   })
 
   it('warns when the index was cut for the window', () => {

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { after, before, describe, it } from 'node:test'
 import { apply, name } from '../index.js'
+import { fakeSession, memoryBlocks } from './fake-session.mjs'
 
 const sandbox = mkdtempSync(join(tmpdir(), 'dsh-memory-plugin-'))
 after(() => rmSync(sandbox, { recursive: true, force: true }))
@@ -28,8 +29,14 @@ before(() => {
 function mount(config) {
   const guards = []
   const listeners = new Map()
+  const logs = []
+  /** Format a log call the way the host logger does, so assertions can read the line. */
+  const record = (...args) => {
+    let next = 1
+    logs.push(String(args[0]).replace(/%s/g, () => String(args[next++] ?? '')))
+  }
   const ctx = {
-    logger: { warn() {} },
+    logger: { info: record, warn: record },
     inject(_deps, callback) {
       callback({
         workingDirectory: { get: () => undefined },
@@ -51,40 +58,19 @@ function mount(config) {
     },
   }
   apply(ctx, config)
-  return { guards, listeners }
-}
-
-/**
- * A session stand-in whose derived history is the array the test commits into.
- * @param {{ origin?: 'subagent' }} options - session header facts.
- * @returns {{ header: object, deriveMessages: Function }} session.
- */
-function fakeSession(options = {}) {
-  const messages = []
-  const session = {
-    header: { cwd, ...(options.origin === undefined ? {} : { origin: options.origin }) },
-    messages,
-    deriveMessages: () => messages,
-  }
-  return session
+  return { guards, listeners, logs }
 }
 
 /**
  * Run one `agent/pre-step` through the plugin's listener.
  * @param {Function} listener - registered pre-step listener.
  * @param {object} session - session stand-in.
+ * @param {object[]} [messages] - the messages this step claimed.
  * @returns {Promise<object>} the decision the loop would receive.
  */
-async function step(listener, session) {
-  const decision = { kind: 'enter', messages: [{ role: 'user', content: [], source: { kind: 'user' } }] }
+async function step(listener, session, messages = [{ role: 'user', content: [], source: { kind: 'user' } }]) {
+  const decision = { kind: 'enter', messages }
   return listener({ agent: { session }, signal: new AbortController().signal }, async () => decision)
-}
-
-/** Commit whatever the step decided, as the loop does. */
-function commit(session, decision) {
-  for (const message of decision.messages) {
-    if (message.source.kind === 'memory') session.messages.push(message)
-  }
 }
 
 describe('mounting', () => {
@@ -106,7 +92,7 @@ describe('mounting', () => {
   it('keeps the token gate behind the policy above it', async () => {
     const { listeners } = mount({})
     const decision = await listeners.get('tools/pre-execute')(
-      { name: 'write', arguments: { file_path: indexPath, content: 'x' }, agent: { session: fakeSession() } },
+      { name: 'write', arguments: { file_path: indexPath, content: 'x' }, agent: { session: fakeSession(cwd) } },
       async () => ({ kind: 'deny', reason: 'another policy refused this call' }),
     )
     assert.deepEqual(decision, { kind: 'deny', reason: 'another policy refused this call' })
@@ -115,7 +101,7 @@ describe('mounting', () => {
   it('lets the token gate allow with its caps disabled', async () => {
     const { listeners } = mount({ lineTokenCap: 0, totalTokenCap: 0 })
     const decision = await listeners.get('tools/pre-execute')(
-      { name: 'write', arguments: { file_path: indexPath, content: 'x'.repeat(400) }, agent: { session: fakeSession() } },
+      { name: 'write', arguments: { file_path: indexPath, content: 'x'.repeat(400) }, agent: { session: fakeSession(cwd) } },
       async () => ({ kind: 'allow' }),
     )
     assert.deepEqual(decision, { kind: 'allow' })
@@ -125,11 +111,13 @@ describe('mounting', () => {
 describe('injection', () => {
   it('creates the store, keeps it out of git, and appends the block', async () => {
     const { listeners } = mount({})
-    const session = fakeSession()
+    const session = fakeSession(cwd)
     const decision = await step(listeners.get('agent/pre-step'), session)
 
-    assert.equal(decision.messages.length, 2)
-    const block = decision.messages[1]
+    assert.equal(decision.messages.length, 1)
+    const visible = memoryBlocks(session)
+    assert.equal(visible.length, 1)
+    const block = visible[0]
     assert.equal(block.role, 'user')
     assert.equal(block.source.kind, 'memory')
     assert.equal(block.source.indexPath, indexPath)
@@ -143,59 +131,100 @@ describe('injection', () => {
 
   it('does not send the same block twice', async () => {
     const { listeners } = mount({})
-    const session = fakeSession()
+    const session = fakeSession(cwd)
     const listener = listeners.get('agent/pre-step')
 
-    const first = await step(listener, session)
-    commit(session, first)
-    const second = await step(listener, session)
-    assert.equal(second.messages.length, 1)
+    await step(listener, session)
+    await step(listener, session)
+    assert.equal(session.events.length, 1)
   })
 
-  it('sends it again after the index changes', async () => {
+  it('replaces the block in place when the index changes, so one block stays visible', async () => {
     const { listeners } = mount({})
-    const session = fakeSession()
+    const session = fakeSession(cwd)
     const listener = listeners.get('agent/pre-step')
 
-    commit(session, await step(listener, session))
+    await step(listener, session)
+    const firstSeq = session.nodes[0]
     writeFileSync(indexPath, '- [first](first.md) — a note\n')
-    const next = await step(listener, session)
-    assert.equal(next.messages.length, 2)
-    assert.match(next.messages[1].content[0].text, /first\.md/)
+    await step(listener, session)
 
-    commit(session, next)
-    assert.equal((await step(listener, session)).messages.length, 1)
+    assert.equal(memoryBlocks(session).length, 1)
+    assert.match(memoryBlocks(session)[0].content[0].text, /first\.md/)
+    assert.equal(session.nodes.length, 1)
+    assert.equal(session.nodes[0], firstSeq + 1, 'the replacement takes the old node\'s position')
+    assert.deepEqual(session.events.at(-1).sourceEventSeqs, [firstSeq])
   })
 
-  it('sends it again when compaction removed the block', async () => {
+  it('keeps every version in the log for replay', async () => {
     const { listeners } = mount({})
-    const session = fakeSession()
+    const session = fakeSession(cwd)
     const listener = listeners.get('agent/pre-step')
 
-    commit(session, await step(listener, session))
-    session.messages.length = 0 // derived history no longer holds it
-    assert.equal((await step(listener, session)).messages.length, 2)
+    writeFileSync(indexPath, '- [zero](zero.md) — start\n')
+    await step(listener, session)
+    writeFileSync(indexPath, '- [first](first.md) — a note\n')
+    await step(listener, session)
+    writeFileSync(indexPath, '- [first](first.md) — a note\n- [second](second.md) — another\n')
+    await step(listener, session)
+
+    const logged = session.events.filter((event) => event.data?.source?.kind === 'memory')
+    assert.equal(logged.length, 3)
+    assert.equal(memoryBlocks(session).length, 1)
+    assert.match(memoryBlocks(session)[0].content[0].text, /second\.md/)
+    assert.equal(new Set(logged.map((event) => event.data.source.digest)).size, 3)
+  })
+
+  it('appends again when compaction removed the previous block', async () => {
+    const { listeners } = mount({})
+    const session = fakeSession(cwd)
+    const listener = listeners.get('agent/pre-step')
+
+    await step(listener, session)
+    writeFileSync(indexPath, '- [first](first.md) — a note\n')
+    session.nodes.length = 0 // derived history no longer holds the block
+    await step(listener, session)
+    assert.equal(memoryBlocks(session).length, 1)
+    assert.equal(session.events.at(-1).surfaceOp, 'append')
   })
 
   it('stays out of a subagent session by default', async () => {
     const { listeners } = mount({})
-    const decision = await step(listeners.get('agent/pre-step'), fakeSession({ origin: 'subagent' }))
+    const session = fakeSession(cwd, { origin: 'subagent' })
+    const decision = await step(listeners.get('agent/pre-step'), session)
     assert.equal(decision.messages.length, 1)
+    assert.equal(session.events.length, 0)
   })
 
   it('can be given to subagents on request', async () => {
     const { listeners } = mount({ injectSubagents: true })
-    const decision = await step(listeners.get('agent/pre-step'), fakeSession({ origin: 'subagent' }))
-    assert.equal(decision.messages.length, 2)
+    const session = fakeSession(cwd, { origin: 'subagent' })
+    await step(listeners.get('agent/pre-step'), session)
+    assert.equal(memoryBlocks(session).length, 1)
   })
 
   it('never blocks a rejected step', async () => {
     const { listeners } = mount({})
+    const session = fakeSession(cwd)
     const decision = await listeners.get('agent/pre-step')(
-      { agent: { session: fakeSession() }, signal: new AbortController().signal },
+      { agent: { session }, signal: new AbortController().signal },
       async () => ({ kind: 'reject' }),
     )
     assert.deepEqual(decision, { kind: 'reject' })
+    assert.equal(session.events.length, 0)
+  })
+
+  it('appends nothing for a step that claimed no message', async () => {
+    const { listeners } = mount({})
+    const session = fakeSession(cwd)
+    await step(listeners.get('agent/pre-step'), session, [])
+    assert.equal(session.events.length, 0)
+  })
+
+  it('reports at mount the caps it can enforce, and why a token cap is off', () => {
+    const { logs } = mount({})
+    assert.ok(logs.some((line) => line.includes('200 lines / 25600 bytes')))
+    assert.ok(logs.some((line) => line.includes('token caps off: no tokenizer interpreter is configured')))
   })
 
   it('never blocks a step whose store cannot be created', async () => {

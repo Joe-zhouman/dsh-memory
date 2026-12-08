@@ -23,7 +23,7 @@
 
 import { readIndex } from './index-file.js'
 import { indexWriteTarget, simulateEdit } from './guard.js'
-import { createLineCounter } from './tokenizer.js'
+import { createTokenCounter } from './tokenizer.js'
 
 /** How many offending lines a refusal spells out before summarizing the rest. */
 const REPORTED_LINES = 8
@@ -32,17 +32,18 @@ const QUOTED_CHARS = 90
 
 /**
  * Build the gate for one plugin instance.
- * @param {import('./config.js').ResolvedConfig} config - resolved configuration.
+ * @param {import('./config.js').ResolvedConfig} config - resolved configuration, carrying
+ *   the token caps this deployment can actually enforce.
  * @param {{ workingDirectory: object | undefined }} services - optional live services.
  * @param {(reason: string) => void} warn - report a skipped check, already deduplicated.
- * @param {{ count?: import('./tokenizer.js').LineCounter }} [deps] - counter override for tests.
+ * @param {{ count?: import('./tokenizer.js').TokenCounter }} [deps] - counter override for tests.
  * @returns {(exec: object) => Promise<{ kind: 'deny', reason: string } | undefined>} gate:
  *   a pre-execute decision, or undefined to leave the call allowed.
  */
 export function createTokenGate(config, services, warn, deps = {}) {
   // One `.git` walk per distinct session directory, as in the cap guard.
   const locatedByCwd = new Map()
-  const count = deps.count ?? createLineCounter(config)
+  const count = deps.count ?? createTokenCounter(config)
 
   return async function refuseLongIndexLines(exec) {
     if (config.lineTokenCap <= 0 && config.totalTokenCap <= 0) return undefined
@@ -70,15 +71,15 @@ export function createTokenGate(config, services, warn, deps = {}) {
  * @param {object} exec - tool execution.
  * @param {{ tool: string, args: object, store: object, whole: boolean }} target - the write.
  * @param {import('./config.js').ResolvedConfig} config - resolved configuration.
- * @param {import('./tokenizer.js').LineCounter} count - token counter.
+ * @param {import('./tokenizer.js').TokenCounter} count - token counter.
  * @returns {Promise<{ kind: 'deny', reason: string } | undefined>} decision.
  */
 async function decide(exec, target, config, count) {
   const current = readIndex(target.store.index, config.maxIndexBytes)
   const text = resultingText(target, current.text)
   if (text === undefined) return undefined
-  const counts = await count([text, current.text], exec?.signal)
-  const reason = tokenVerdict(text, counts[0], counts[1], config)
+  const [candidate, present] = await count([text, current.text], exec?.signal)
+  const reason = tokenVerdict(text, candidate, present, config)
   return reason === undefined ? undefined : { kind: 'deny', reason }
 }
 
@@ -106,14 +107,15 @@ function resultingText(target, currentText) {
  * The refusal for one candidate index, or undefined when it passes.
  *
  * @param {string} text - the text the write would leave behind.
- * @param {number[]} counts - one token count per line of `text`.
- * @param {number[]} currentCounts - one token count per line of the file on disk.
+ * @param {import('./tokenizer.js').TextTokens} candidate - counts for `text`.
+ * @param {import('./tokenizer.js').TextTokens} present - counts for the file on disk.
  * @param {import('./config.js').ResolvedConfig} config - resolved configuration.
  * @returns {string | undefined} denial reason, or undefined to allow.
  */
-export function tokenVerdict(text, counts, currentCounts, config) {
+export function tokenVerdict(text, candidate, present, config) {
   const problems = []
   const lines = text.split('\n')
+  const counts = candidate.counts
 
   if (config.lineTokenCap > 0) {
     const over = []
@@ -128,8 +130,10 @@ export function tokenVerdict(text, counts, currentCounts, config) {
   }
 
   if (config.totalTokenCap > 0) {
-    const total = sum(counts)
-    const currentTotal = sum(currentCounts)
+    // The whole-text count, not the sum of the line counts: the index ships as one run of
+    // tokens, and a tokenizer merges across line breaks.
+    const total = candidate.total
+    const currentTotal = present.total
     if (total > config.totalTokenCap && total > currentTotal) {
       problems.push(
         `The memory index holds ${total} tokens, over the ${config.totalTokenCap}-token ` +
@@ -161,15 +165,6 @@ function lineProblem(over, cap) {
     'Move everything that is not the hint into the note, shorten these lines to 30 tokens ' +
     'or less, then write again.',
   ].join('\n')
-}
-
-/**
- * Sum a per-line count array.
- * @param {number[]} counts - token counts.
- * @returns {number} total tokens.
- */
-function sum(counts) {
-  return counts.reduce((total, count) => total + count, 0)
 }
 
 /**

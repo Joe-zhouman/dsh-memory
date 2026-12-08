@@ -174,6 +174,11 @@ function measure(current, config) {
 /**
  * Reconstruct a partial edit's result when its arguments carry enough to do it.
  *
+ * `insert` splices whole lines exactly as `str_replace_editor` does: `insert_line` is the
+ * 0-based index the new text is inserted before, and a line beyond the file is a call the
+ * real tool rejects, so the file stays as it is. Without this reconstruction a compliant
+ * index could be pushed over the cap by an insert the guard never measured.
+ *
  * A missing or ambiguous old string means the real tool errors and changes nothing, so
  * the current text is the honest prediction. The token gate shares this reconstruction,
  * so a write is judged by the same resulting text in both gates.
@@ -183,6 +188,8 @@ function measure(current, config) {
  * @returns {string | undefined} predicted text, or undefined when this shape is unknown.
  */
 export function simulateEdit(current, args) {
+  const insert = insertArgs(args)
+  if (insert !== undefined) return insertAt(current, insert)
   const oldText = firstString(args.old_string, args.old_str)
   if (oldText === undefined || oldText === '') return undefined
   const newText = firstString(args.new_string, args.new_str) ?? ''
@@ -192,6 +199,34 @@ export function simulateEdit(current, args) {
   const second = current.indexOf(oldText, first + oldText.length)
   if (second !== -1) return current
   return current.slice(0, first) + newText + current.slice(first + oldText.length)
+}
+
+/**
+ * The line insert this call would perform, when its arguments name one.
+ * @param {object} args - tool arguments.
+ * @returns {{ line: number, text: string } | undefined} the insert, or undefined.
+ */
+function insertArgs(args) {
+  const line = args.insert_line
+  const text = firstString(args.new_str, args.new_string)
+  if (typeof line !== 'number' || !Number.isInteger(line) || line < 0 || text === undefined) return undefined
+  return { line, text }
+}
+
+/**
+ * Splice text into a file's lines the way `str_replace_editor insert` does.
+ * @param {string} current - text on disk.
+ * @param {{ line: number, text: string }} insert - the insert.
+ * @returns {string} resulting text; an out-of-range line leaves the file unchanged.
+ */
+function insertAt(current, insert) {
+  const lines = current.split('\n')
+  if (insert.line > lines.length) return current
+  return [
+    ...lines.slice(0, insert.line),
+    ...insert.text.split('\n'),
+    ...lines.slice(insert.line),
+  ].join('\n')
 }
 
 /** First string among the candidates, or undefined. */

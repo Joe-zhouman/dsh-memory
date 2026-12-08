@@ -11,8 +11,10 @@
  *      ancestor instead), so a checkout moves or is cloned elsewhere without touching
  *      configuration.
  *   2. It puts the index in front of the model. The block is a durable user message,
- *      sent again only when its own content changes — not a runtime context, which dsh
- *      re-sends whole on every unrelated runtime change.
+ *      committed again only when its own content changes, and then as a surface
+ *      replacement of the previous block: the log keeps every version, the request
+ *      derives one. Not a runtime context, which dsh re-sends whole on every unrelated
+ *      runtime change.
  *   3. It enforces the index cap. `ctx.tools.guard()` denies a write that would grow the
  *      index past its line and byte caps, monotonically, while a shrinking write always
  *      passes. A second gate on `tools/pre-execute` measures every candidate index with
@@ -29,9 +31,10 @@ import { join } from 'node:path'
 import { resolveConfig } from './src/config.js'
 import { locate } from './src/store.js'
 import { RULES_REVISION, memoryBlock } from './src/rules.js'
-import { digestOf, memoryMessage, visibleMemoryDigest } from './src/inject.js'
+import { digestOf, memoryMessage, visibleMemoryDigest, appendMemoryBlock } from './src/inject.js'
 import { createGuard, cwdOf } from './src/guard.js'
 import { createTokenGate } from './src/token-gate.js'
+import { effectiveTokenLimits } from './src/tokenizer.js'
 import { readIndex } from './src/index-file.js'
 
 /** Bundle id, as the profile's cordis row names it. */
@@ -79,10 +82,20 @@ export function apply(ctx, config) {
 
   ctx.tools.guard(createGuard(resolved, services))
 
+  // The token caps are only worth advertising when this deployment can measure them. The
+  // decision is made once, at mount: a missing interpreter turns both caps off for the
+  // gate and for the rules text, and is reported here rather than on every write.
+  const limits = effectiveTokenLimits(resolved)
+  reportLimits(ctx, resolved, limits)
+
   // The line token cap needs a tokenizer process, which the synchronous guard API cannot
   // await without freezing the host. It runs on the pre-execute waterfall instead, after
   // every other policy has allowed the call, and denies by its own full-content check.
-  const tokenGate = createTokenGate(resolved, services, tokenWarnings(ctx))
+  const tokenGate = createTokenGate(
+    { ...resolved, lineTokenCap: limits.lineTokenCap, totalTokenCap: limits.totalTokenCap },
+    services,
+    tokenWarnings(ctx),
+  )
   ctx.on('tools/pre-execute', async (exec, next) => {
     const decision = await next()
     if (decision?.kind !== 'allow') return decision
@@ -92,42 +105,70 @@ export function apply(ctx, config) {
 
   ctx.on('agent/pre-step', async (payload, next) => {
     const decision = await next()
-    // Only a step that actually runs can carry the block; a rejected one owns no turn.
+    // Only a step that actually runs can carry the block; a rejected one owns no turn,
+    // and a step that claimed nothing would leave a stray event inside a turn that ends
+    // without a request.
     if (decision?.kind !== 'enter' || !Array.isArray(decision.messages)) return decision
+    if (decision.messages.length === 0) return decision
     if (payload?.signal?.aborted === true) return decision
-    let message
     try {
-      message = memoryMessageFor(payload.agent, resolved, services)
+      publishMemory(payload.agent, resolved, services, limits)
     } catch (error) {
       reportOnce(ctx, error)
-      return decision
     }
-    return message === undefined ? decision : { ...decision, messages: [...decision.messages, message] }
+    return decision
   })
 }
 
 /**
- * Build this step's block, or undefined when the session already holds this exact one.
+ * Put the current block in front of this session's model, or leave the session alone when
+ * it already holds exactly that block.
+ *
+ * The block is appended here rather than returned in the step's messages because only a
+ * commit made here can choose a surface operation: the loop appends every returned
+ * message, which would leave the previous block in derived history.
+ *
  * @param {object} agent - dsh Agent entering the step.
  * @param {import('./src/config.js').ResolvedConfig} config - resolved configuration.
  * @param {{ workingDirectory: object | undefined }} services - optional live services.
- * @returns {object | undefined} the message to append, or undefined.
+ * @param {{ lineTokenCap: number, totalTokenCap: number }} limits - enforced token caps.
+ * @returns {void}
  */
-function memoryMessageFor(agent, config, services) {
+function publishMemory(agent, config, services, limits) {
   const session = agent?.session
-  if (session === undefined || session === null) return undefined
+  if (session === undefined || session === null) return
   // A subagent works for one task in one scope; the parent's memory is not its context.
-  if (config.injectSubagents !== true && session.header?.origin === 'subagent') return undefined
+  if (config.injectSubagents !== true && session.header?.origin === 'subagent') return
   const cwd = cwdOf(session, services)
-  if (cwd === undefined) return undefined
+  if (cwd === undefined) return
   const store = locate(cwd, config)
-  if (store === undefined) return undefined
+  if (store === undefined) return
   ensureStore(store, config)
   const index = readIndex(store.index, config.maxIndexBytes)
-  const text = memoryBlock({ store, config, index })
+  const text = memoryBlock({ store, config, index, limits })
   const digest = digestOf(text)
-  if (visibleMemoryDigest(session) === digest) return undefined
-  return memoryMessage(text, { indexPath: store.index, digest, revision: RULES_REVISION })
+  if (visibleMemoryDigest(session) === digest) return
+  appendMemoryBlock(session, memoryMessage(text, { indexPath: store.index, digest, revision: RULES_REVISION }))
+}
+
+/**
+ * Report the caps this deployment enforces, once, at mount.
+ *
+ * The rules in the block render from the same numbers, so an operator reading the log and
+ * a model reading the block cannot disagree about which limits are live.
+ *
+ * @param {import('@deepseek-ai/cordis').Context} ctx - plugin context.
+ * @param {import('./src/config.js').ResolvedConfig} config - resolved configuration.
+ * @param {{ lineTokenCap: number, totalTokenCap: number, reason: string | undefined }} limits -
+ *   enforced token caps.
+ * @returns {void}
+ */
+function reportLimits(ctx, config, limits) {
+  const caps = [`${config.maxLines} lines`, `${config.maxBytes} bytes`]
+  if (limits.totalTokenCap > 0) caps.push(`${limits.totalTokenCap} tokens overall`)
+  if (limits.lineTokenCap > 0) caps.push(`${limits.lineTokenCap} tokens per line`)
+  ctx.logger?.info?.('memory: index caps %s', caps.join(' / '))
+  if (limits.reason !== undefined) ctx.logger?.warn?.('memory: token caps off: %s', limits.reason)
 }
 
 /**

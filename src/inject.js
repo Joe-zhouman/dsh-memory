@@ -74,6 +74,67 @@ export function visibleMemoryDigest(session) {
   return undefined
 }
 
+/**
+ * The newest memory block still on the model-visible surface, with the sequence number
+ * a replacement needs.
+ *
+ * This reads the log, so it runs only when a block actually changed, not on every step:
+ * {@link visibleMemoryDigest} answers the cheap "is the model already holding this?"
+ * question first. A block shadowed by compaction is absent from `surface.nodes` and is
+ * therefore not a replacement target — the caller appends instead.
+ *
+ * @param {object} session - dsh Session.
+ * @returns {{ seq: number, digest: string } | undefined} the node, or undefined.
+ */
+export function visibleMemoryNode(session) {
+  let nodes
+  let events
+  try {
+    nodes = session.surface?.nodes
+    events = session.snapshotEvents?.()
+  } catch {
+    return undefined
+  }
+  if (!Array.isArray(nodes) || !Array.isArray(events)) return undefined
+  for (let index = nodes.length - 1; index >= 0; index--) {
+    const seq = nodes[index]
+    const event = events[seq]
+    if (event?.type !== 'user/message') continue
+    const source = event.data?.source
+    if (source?.kind !== SOURCE_KIND) continue
+    return { seq, digest: typeof source.digest === 'string' ? source.digest : '' }
+  }
+  return undefined
+}
+
+/**
+ * Put one block in front of the model, replacing the session's previous block when there
+ * is one.
+ *
+ * The replacement is the whole point: appending the new block leaves the old one in
+ * derived history, so a corrected or retracted fact keeps reaching the model for the rest
+ * of the session. A surface `replace` swaps the node in place — the log keeps every
+ * version for replay, resume, and fork, while the request derives exactly one block. The
+ * surface splices the node at the shadowed node's position, so the block stays where it
+ * was first injected rather than drifting to the tail.
+ *
+ * `sourceEventSeqs` must cover every shadowed node, which for a single-node replacement
+ * is that node alone.
+ *
+ * @param {object} session - dsh Session.
+ * @param {object} message - the block built by {@link memoryMessage}.
+ * @returns {object} the appended event.
+ */
+export function appendMemoryBlock(session, message) {
+  const previous = visibleMemoryNode(session)
+  return session.append('user/message', message, previous === undefined
+    ? { surfaceOp: 'append' }
+    : {
+      surfaceOp: { op: 'replace', startSeq: previous.seq, endSeq: previous.seq },
+      sourceEventSeqs: [previous.seq],
+    })
+}
+
 /** Recursively freeze a plain object graph, as message creation in dsh does. */
 function deepFreeze(value) {
   if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value

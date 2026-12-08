@@ -5,12 +5,15 @@ import assert from 'node:assert/strict'
 import { after, before, describe, it } from 'node:test'
 import { resolveConfig } from '../src/config.js'
 import { createTokenGate } from '../src/token-gate.js'
+import { effectiveTokenLimits } from '../src/tokenizer.js'
 
 const sandbox = mkdtempSync(join(tmpdir(), 'dsh-memory-token-'))
 after(() => rmSync(sandbox, { recursive: true, force: true }))
 
 const cwd = join(sandbox, 'repo')
 const indexPath = join(cwd, '.agents', 'memory', 'MEMORY.md')
+/** Any existing file stands in for the tokenizer; nothing loads it in these tests. */
+const tokenizerFile = join(sandbox, 'tokenizer.json')
 
 /** Two 20-token pointer lines, long enough to be a real index and short enough to pass. */
 function shortIndex() {
@@ -41,10 +44,13 @@ function exec(name, args, options = {}) {
 /**
  * A counter whose token count is the line length, so a test can size a line exactly.
  * @param {string[]} texts - candidate texts.
- * @returns {Promise<number[][]>} one count per line.
+ * @returns {Promise<{ counts: number[], total: number }[]>} one entry per text.
  */
 function byLength(texts) {
-  return Promise.resolve(texts.map((text) => text.split('\n').map((line) => line.length)))
+  return Promise.resolve(texts.map((text) => {
+    const counts = text.split('\n').map((line) => line.length)
+    return { counts, total: counts.reduce((sum, count) => sum + count, 0) }
+  }))
 }
 
 /**
@@ -148,9 +154,17 @@ describe('what the token gate ignores', () => {
 
   it('leaves an edit it cannot reconstruct to the size guard', async () => {
     assert.equal(
-      await gateFor({}).gate(exec('insert', { file_path: indexPath, insert_line: 1, new_str: 'x'.repeat(400) })),
+      await gateFor({}).gate(exec('edit', { file_path: indexPath, new_string: 'x'.repeat(400) })),
       undefined,
     )
+  })
+
+  it('judges an insert by the text it would leave behind', async () => {
+    const decision = await gateFor({}).gate(exec('insert', {
+      file_path: indexPath, insert_line: 1, new_str: 'x'.repeat(400),
+    }))
+    assert.equal(decision.kind, 'deny')
+    assert.match(decision.reason, /caps each line at 40 tokens/)
   })
 
   it('does nothing at all when both token caps are off', async () => {
@@ -168,10 +182,47 @@ describe('what the token gate ignores', () => {
   })
 })
 
+describe('the caps a deployment can enforce', () => {
+  before(() => writeFileSync(tokenizerFile, '{}'))
+
+  it('keeps both caps when the interpreter and the tokenizer file are there', () => {
+    assert.deepEqual(
+      effectiveTokenLimits(resolveConfig({ tokenizerPython: process.execPath, tokenizerFile })),
+      { lineTokenCap: 40, totalTokenCap: 3000, reason: undefined },
+    )
+  })
+
+  it('turns both caps off and names the missing interpreter', () => {
+    const limits = effectiveTokenLimits(resolveConfig({
+      tokenizerPython: join(sandbox, 'no-such-python.exe'),
+      tokenizerFile,
+    }))
+    assert.equal(limits.lineTokenCap, 0)
+    assert.equal(limits.totalTokenCap, 0)
+    assert.match(limits.reason, /tokenizer interpreter not found/)
+  })
+
+  it('turns both caps off when no tokenizer is configured at all', () => {
+    const limits = effectiveTokenLimits(resolveConfig({}))
+    assert.deepEqual([limits.lineTokenCap, limits.totalTokenCap], [0, 0])
+    assert.match(limits.reason, /no tokenizer interpreter is configured/)
+  })
+
+  it('treats caps switched off on purpose as off, without warning about the tokenizer', () => {
+    assert.deepEqual(
+      effectiveTokenLimits(resolveConfig({ lineTokenCap: 0, totalTokenCap: 0 })),
+      { lineTokenCap: 0, totalTokenCap: 0, reason: undefined },
+    )
+  })
+})
+
 describe('a gate whose tokenizer is unavailable', () => {
   it('fails open and reports the missing interpreter once', async () => {
     const warnings = []
-    const config = resolveConfig({ tokenizerPython: join(sandbox, 'no-such-python.exe') })
+    const config = resolveConfig({
+      tokenizerPython: join(sandbox, 'no-such-python.exe'),
+      tokenizerFile: tokenizerFile,
+    })
     const gate = createTokenGate(config, { workingDirectory: undefined }, (reason) => warnings.push(reason))
     const decision = await gate(exec('write', { file_path: indexPath, content: 'x'.repeat(400) }))
     assert.equal(decision, undefined)

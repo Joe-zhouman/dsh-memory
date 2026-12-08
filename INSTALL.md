@@ -119,13 +119,13 @@ bundle 已经插入了 `id: memory` 行，要改的是配置：在 profile 的 `
 
 字段全表与语义见 [README 的配置一节](README.md#配置)。
 
-> `tokenizerPython` / `tokenizerFile` 的默认值是作者本机路径。换机器时必须覆盖，否则 token 闸一直 fail-open（见 3 节）。
+> `tokenizerPython` / `tokenizerFile` **没有默认值**：插件不内置任何机器路径，两项都必须由 profile 的配置给出。缺任一项时 token 两项上限关闭，启动日志会写明原因，行数与字节上限照旧生效（见 3 节）。
 
 ## 5. 升级
 
 - 本仓库更新后：在 profile 目录重跑 `pnpm install`，或 `install.ps1 -ForceInstall`。
 - 之后完全重启宿主。web profile 刷新页面即可，但**首次登记新插件必须重启宿主**。
-- 版本看 `package.json` 的 `version`；行为变化见 commit 历史。当前 `0.2.0`，测试套件 75 条。
+- 版本看 `package.json` 的 `version`；行为变化见 commit 历史。当前 `0.3.0`，测试套件 91 条。
 
 ## 6. 卸载与回滚
 

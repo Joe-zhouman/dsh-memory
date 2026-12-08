@@ -1,12 +1,18 @@
 /**
- * Per-line token counts from the shared GLM tokenizer.
+ * Token counts from the shared GLM tokenizer.
  *
  * The counts come from a real tokenizer, not a length estimate: CJK and Latin text
- * have different densities, and the line cap is a policy number, so guessing it from
+ * have different densities, and the caps are policy numbers, so guessing them from
  * character count would either refuse legitimate hooks or wave oversized ones through.
- * The tokenizer lives in the Python environment ZCode's hooks already share, which is
- * slow to start (one ~20 MB tokenizer.json load); the caller decides when a write is
- * worth that cost, and every failure here means "no verdict", never "deny".
+ * The tokenizer lives in a Python environment, which is slow to start (one ~20 MB
+ * tokenizer.json load); the caller decides when a write is worth that cost, and every
+ * failure here means "no verdict", never "deny".
+ *
+ * Each text is counted twice because the two caps measure different things: one count per
+ * line holds each pointer line to its budget, and one count of the whole text is what the
+ * index costs as a contiguous run of tokens. Summing the line counts would drift from the
+ * second number, because a tokenizer merges across a line break exactly as it does inside
+ * a line.
  *
  * @module dsh-memory/tokenizer
  */
@@ -32,10 +38,57 @@ export class TokenCountUnavailableError extends Error {
 }
 
 /**
- * @typedef {(texts: string[], signal?: AbortSignal) => Promise<number[][]>} LineCounter
- *   Resolves one token count per line of each text, or rejects with
+ * @typedef {object} TextTokens
+ * @property {number[]} counts - one token count per line of the text, in order.
+ * @property {number} total - token count of the whole text.
+ */
+
+/**
+ * @typedef {(texts: string[], signal?: AbortSignal) => Promise<TextTokens[]>} TokenCounter
+ *   Resolves one {@link TextTokens} per text, or rejects with
  *   {@link TokenCountUnavailableError} when no count is possible.
  */
+
+/**
+ * Why this deployment cannot count tokens, or undefined when it can.
+ *
+ * Worth computing once at mount: a missing interpreter or tokenizer file makes the caps
+ * unenforceable, and the model must not be told they are enforced.
+ *
+ * @param {import('./config.js').ResolvedConfig} config - resolved configuration.
+ * @returns {string | undefined} the reason, or undefined when counting is possible.
+ */
+export function tokenizerProblem(config) {
+  const python = config.tokenizerPython
+  const tokenizer = config.tokenizerFile
+  if (typeof python !== 'string' || python === '') return 'no tokenizer interpreter is configured'
+  if (typeof tokenizer !== 'string' || tokenizer === '') return 'no tokenizer file is configured'
+  if (!existsSync(python)) return `tokenizer interpreter not found: ${python}`
+  if (!existsSync(HELPER)) return `token count helper not found: ${HELPER}`
+  if (!existsSync(tokenizer)) return `tokenizer file not found: ${tokenizer}`
+  return undefined
+}
+
+/**
+ * The token caps this deployment can actually enforce.
+ *
+ * A cap the plugin cannot measure is reported as zero and explained, so the rules text
+ * rendered from it never claims a budget that nothing checks.
+ *
+ * @param {import('./config.js').ResolvedConfig} config - resolved configuration.
+ * @returns {{ lineTokenCap: number, totalTokenCap: number, reason: string | undefined }} limits.
+ */
+export function effectiveTokenLimits(config) {
+  // Caps turned off on purpose are not a missing tokenizer.
+  if (config.lineTokenCap <= 0 && config.totalTokenCap <= 0) {
+    return { lineTokenCap: 0, totalTokenCap: 0, reason: undefined }
+  }
+  const problem = tokenizerProblem(config)
+  if (problem === undefined) {
+    return { lineTokenCap: config.lineTokenCap, totalTokenCap: config.totalTokenCap, reason: undefined }
+  }
+  return { lineTokenCap: 0, totalTokenCap: 0, reason: problem }
+}
 
 /**
  * Build the counter for one plugin instance.
@@ -46,30 +99,14 @@ export class TokenCountUnavailableError extends Error {
  * @param {import('./config.js').ResolvedConfig} config - resolved configuration.
  * @param {(python: string, args: string[], input: string, signal?: AbortSignal) => Promise<string>} [run] -
  *   process runner; tests substitute one that answers without a tokenizer.
- * @returns {LineCounter} counter for this deployment.
+ * @returns {TokenCounter} counter for this deployment.
  */
-export function createLineCounter(config, run = runHelper) {
-  return async function countLines(texts, signal) {
-    const python = config.tokenizerPython
-    const tokenizer = config.tokenizerFile
-    if (typeof python !== 'string' || python === '') {
-      throw new TokenCountUnavailableError('no tokenizer interpreter is configured')
-    }
-    if (typeof tokenizer !== 'string' || tokenizer === '') {
-      throw new TokenCountUnavailableError('no tokenizer file is configured')
-    }
-    if (!existsSync(python)) {
-      throw new TokenCountUnavailableError(`tokenizer interpreter not found: ${python}`)
-    }
-    if (!existsSync(HELPER)) {
-      throw new TokenCountUnavailableError(`token count helper not found: ${HELPER}`)
-    }
-    if (!existsSync(tokenizer)) {
-      throw new TokenCountUnavailableError(`tokenizer file not found: ${tokenizer}`)
-    }
-
-    const request = JSON.stringify({ tokenizer, texts })
-    const stdout = await run(python, [HELPER], request, signal)
+export function createTokenCounter(config, run = runHelper) {
+  return async function countTexts(texts, signal) {
+    const problem = tokenizerProblem(config)
+    if (problem !== undefined) throw new TokenCountUnavailableError(problem)
+    const request = JSON.stringify({ tokenizer: config.tokenizerFile, texts })
+    const stdout = await run(config.tokenizerPython, [HELPER], request, signal)
     return parseCounts(stdout, texts)
   }
 }
@@ -82,7 +119,7 @@ export function createLineCounter(config, run = runHelper) {
  *
  * @param {string} stdout - helper stdout.
  * @param {string[]} texts - texts the helper was asked about.
- * @returns {number[][]} one count array per text.
+ * @returns {TextTokens[]} one entry per text.
  */
 function parseCounts(stdout, texts) {
   let payload
@@ -91,19 +128,23 @@ function parseCounts(stdout, texts) {
   } catch {
     throw new TokenCountUnavailableError('token count response was not JSON')
   }
-  const counts = payload?.counts
-  if (!Array.isArray(counts) || counts.length !== texts.length) {
+  const entries = payload?.texts
+  if (!Array.isArray(entries) || entries.length !== texts.length) {
     throw new TokenCountUnavailableError('token count response covered the wrong texts')
   }
-  for (let index = 0; index < texts.length; index++) {
-    const expected = texts[index].split('\n').length
-    const line = counts[index]
-    if (!Array.isArray(line) || line.length !== expected
-      || !line.every((value) => Number.isInteger(value) && value >= 0)) {
+  return texts.map((text, index) => {
+    const entry = entries[index]
+    const counts = entry?.counts
+    const expected = text.split('\n').length
+    if (!Array.isArray(counts) || counts.length !== expected
+      || !counts.every((value) => Number.isInteger(value) && value >= 0)) {
       throw new TokenCountUnavailableError('token count response did not match the text')
     }
-  }
-  return counts
+    if (!Number.isInteger(entry?.total) || entry.total < 0) {
+      throw new TokenCountUnavailableError('token count response carried no whole-text count')
+    }
+    return { counts, total: entry.total }
+  })
 }
 
 /**

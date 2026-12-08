@@ -28,8 +28,11 @@ import { countLines } from './index-file.js'
  * Revision 3 replaced the "~150 characters" pointer-line rule with the token budget the
  * write gate enforces: one decision hook per line, 30 tokens as the target, 40 as the
  * hard cap, with the detail pushed into the note file.
+ *
+ * Revision 4 renders only the caps this deployment can measure: a missing tokenizer no
+ * longer leaves the rules claiming a token budget nothing checks.
  */
-export const RULES_REVISION = 3
+export const RULES_REVISION = 4
 
 const OPEN = '<system-reminder>'
 const CLOSE = '</system-reminder>'
@@ -41,10 +44,13 @@ const CLOSE_ESCAPED = '<\\/system-reminder>'
  * @param {{ dir: string, index: string, root: string }} input.store - located store.
  * @param {import('./config.js').ResolvedConfig} input.config - resolved configuration.
  * @param {import('./index-file.js').IndexFile} input.index - current index contents.
+ * @param {{ lineTokenCap: number, totalTokenCap: number } | undefined} [input.limits] -
+ *   the token caps this deployment can enforce; omitted means the configured ones.
  * @returns {string} the model-facing block.
  */
-export function memoryBlock({ store, config, index }) {
-  const rules = config.rules ?? builtinRules(config)
+export function memoryBlock({ store, config, index, limits }) {
+  const enforced = limits ?? { lineTokenCap: config.lineTokenCap, totalTokenCap: config.totalTokenCap }
+  const rules = config.rules ?? builtinRules(config, enforced)
   const body = [
     `Memory store: ${store.dir}`,
     `Index: ${store.index}`,
@@ -92,10 +98,13 @@ function indexSection({ store, config, index }) {
 export function truncateForPrompt(text, maxLines, maxBytes) {
   if (text === '') return { text: '', truncated: false }
   const lines = text.split('\n')
+  // A trailing newline ends the last line; it does not start another one. Counting it as
+  // a line would report truncation for an index that exactly fills the line cap.
+  const lineCount = countLines(text)
   const kept = []
   let bytes = 0
   for (let i = 0; i < lines.length; i++) {
-    if (i >= maxLines) return { text: kept.join('\n'), truncated: true }
+    if (i >= maxLines && i < lineCount) return { text: kept.join('\n'), truncated: true }
     const line = lines[i]
     const cost = Buffer.byteLength(line, 'utf8') + (i > 0 ? 1 : 0)
     if (bytes + cost > maxBytes) return { text: kept.join('\n'), truncated: true }
@@ -108,9 +117,10 @@ export function truncateForPrompt(text, maxLines, maxBytes) {
 /**
  * The standing rules, with this deployment's caps rendered in.
  * @param {import('./config.js').ResolvedConfig} config - resolved configuration.
+ * @param {{ lineTokenCap: number, totalTokenCap: number }} limits - enforced token caps.
  * @returns {string} rules markdown.
  */
-function builtinRules(config) {
+function builtinRules(config, limits) {
   return [
     'Persistent memory for this project is a directory of plain markdown notes. The index',
     'below is a table of contents: one line per note, pointing at a file in the same',
@@ -159,8 +169,7 @@ function builtinRules(config) {
     '',
     'Then add exactly one pointer line to the index, `- [Title](file.md) — hook`. The hook',
     'is one decision hint — what a future session would otherwise get wrong — not a summary',
-    'of the note. Keep it within 30 tokens; 40 tokens is a hard cap this host enforces on',
-    'every line, and the note file is where detail belongs. The index is a table of',
+    `of the note. ${hookBudget(limits)} The index is a table of`,
     'contents, not a body: never put a note\'s content there. Link related notes from a',
     'note body with `[[name]]`; a `[[name]]` that does not match an existing note yet is',
     'fine — it marks something worth writing later.',
@@ -190,24 +199,62 @@ function builtinRules(config) {
     '## The index is capped',
     '',
     'The index is loaded into every session, so it is capped at',
-    `${capList(config)}. This host refuses a write that would grow it past a size cap`,
-    'or leave any line over the line cap. Compact rather than append: move detail into',
-    'notes, merge duplicates, archive cold notes, and keep each line to one short hook',
-    '(30 tokens) plus its link. A whole-file rewrite that shrinks the index passes the',
-    'size caps even while it is over them, so compact step by step — but a long line',
-    'has to be shortened in the write that leaves it.',
+    `${capList(config, limits)}. ${refusalRule(limits)}`,
+    compactionRule(limits),
   ].join('\n')
 }
 
 /**
- * The caps, as prose: line and byte budgets plus whichever token caps are enabled.
+ * The per-line budget in the words this deployment enforces.
+ * @param {{ lineTokenCap: number }} limits - enforced token caps.
+ * @returns {string} sentence ending in a period.
+ */
+function hookBudget(limits) {
+  if (limits.lineTokenCap <= 0) {
+    return 'Keep it within 30 tokens, and let the note file hold the detail.'
+  }
+  return 'Keep it within 30 tokens; ' +
+    `${limits.lineTokenCap} tokens is a hard cap this host enforces on every line, ` +
+    'and the note file is where detail belongs.'
+}
+
+/**
+ * How a write over a cap is refused, naming only the caps that are enforced.
+ * @param {{ lineTokenCap: number }} limits - enforced token caps.
+ * @returns {string} sentence ending in a period.
+ */
+function refusalRule(limits) {
+  return limits.lineTokenCap > 0
+    ? 'This host refuses a write that would grow it past a size cap or leave any line over the line cap.'
+    : 'This host refuses a write that would grow it past a size cap.'
+}
+
+/**
+ * The compaction advice, including the one rule a shrinking write still has to satisfy.
+ * @param {{ lineTokenCap: number }} limits - enforced token caps.
+ * @returns {string} paragraph, one sentence per line.
+ */
+function compactionRule(limits) {
+  const ending = limits.lineTokenCap > 0
+    ? 'so compact step by step — but a long line has to be shortened in the write that leaves it.'
+    : 'so compact step by step.'
+  return [
+    'Compact rather than append: move detail into notes, merge duplicates, archive cold',
+    'notes, and keep each line to one short hook (30 tokens) plus its link. A whole-file',
+    `rewrite that shrinks the index passes the size caps even while it is over them, ${ending}`,
+  ].join('\n')
+}
+
+/**
+ * The caps, as prose: line and byte budgets plus whichever token caps are enforced.
  * @param {import('./config.js').ResolvedConfig} config - resolved configuration.
+ * @param {{ lineTokenCap: number, totalTokenCap: number }} limits - enforced token caps.
  * @returns {string} human-readable cap list.
  */
-function capList(config) {
+function capList(config, limits) {
   const caps = [`${config.maxLines} lines`, `${config.maxBytes} bytes`]
-  if (config.totalTokenCap > 0) caps.push(`${config.totalTokenCap} tokens overall`)
-  if (config.lineTokenCap > 0) caps.push(`${config.lineTokenCap} tokens per line`)
+  if (limits.totalTokenCap > 0) caps.push(`${limits.totalTokenCap} tokens overall`)
+  if (limits.lineTokenCap > 0) caps.push(`${limits.lineTokenCap} tokens per line`)
   return caps.join(' / ')
 }
 

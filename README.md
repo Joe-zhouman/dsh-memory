@@ -37,7 +37,7 @@
 
 包自带的 `cordis.patch.yml` 会插入 `id: memory` 那一行，不需要手写。profile 用的是 `nodeLinker: hoisted`，`file:` 依赖是**复制**而非软链：改完本仓库源码，必须在 profile 目录重跑 `pnpm install` 才会生效，否则跑的还是旧副本。
 
-tokenizer 环境是可选的（`scripts/setup-tokenizer.ps1`）：缺席只让 token 两项上限失效，行数与字节上限照旧。
+tokenizer 环境是可选的（`scripts/setup-tokenizer.ps1`）：解释器与 tokenizer 文件由 profile 的 `tokenizerPython` / `tokenizerFile` 指定，两者缺席只让 token 两项上限失效（启动日志会说明），行数与字节上限照旧。
 
 ## 配置
 
@@ -60,9 +60,9 @@ tokenizer 环境是可选的（`scripts/setup-tokenizer.ps1`）：缺席只让 t
 | `maxBytes` | `25600` | 索引硬上限（字节） |
 | `maxIndexBytes` | `1048576` | 单次最多读索引多少字节，防止误指向巨型文件 |
 | `lineTokenCap` | `40` | 索引单行 token 上限（GLM-5.3 tokenizer 口径）；0 关闭 |
-| `totalTokenCap` | `3000` | 索引总量 token 上限；0 关闭 |
-| `tokenizerPython` | `D:\softwares\conda-old\envs\tokenizer\python.exe` | 跑计数的解释器；默认值是作者本机路径，换机器必须覆盖（见 [INSTALL.md](INSTALL.md) 第 3 节） |
-| `tokenizerFile` | `L:\zcode\cost-compare\tokenizers\glm-5.3\tokenizer.json` | 计数加载的 tokenizer.json；默认值同为作者本机路径 |
+| `totalTokenCap` | `3000` | 索引总量 token 上限（整段计数）；0 关闭 |
+| `tokenizerPython` | 空 | 跑计数的解释器，**必须由 profile 填**；空 = token 两项上限关闭 |
+| `tokenizerFile` | 空 | 计数加载的 tokenizer.json，**必须由 profile 填**；空 = token 两项上限关闭 |
 | `injectIndex` | `true` | 不注入索引正文时，仍给出索引文件的绝对路径让模型自己读 |
 | `injectSubagents` | `false` | 子会话是否也拿记忆块 |
 | `createStore` | `true` | 库不存在时创建目录与 `.gitignore` |
@@ -94,18 +94,22 @@ tokenizer 环境是可选的（`scripts/setup-tokenizer.ps1`）：缺席只让 t
 |---|---|
 | 全文每行 ≤ 40 tok | 放行 |
 | 任一行 > 40 tok | **拒绝**，报出行号、token 数、截断文本，让模型当场改短 |
-| 总量 > 3000 tok 且比现文件更大 | **拒绝**，提示把细节沉入 note 或删冷条目 |
-| 总量 > 3000 tok 但在缩小 | 放行 —— 允许 3200 → 3100 → 2950 逐步压 |
-| 结果无法重建的 `insert` | 放行，交给上面的行 / 字节闸 |
+| 整段 > 3000 tok 且比现文件更大 | **拒绝**，提示把细节沉入 note 或删冷条目 |
+| 整段 > 3000 tok 但在缩小 | 放行 —— 允许 3200 → 3100 → 2950 逐步压 |
+| 结果无法重建的局部写（缺 `old_string`、`insert_line` 越界） | 放行，交给上面的行 / 字节闸 |
 | tokenizer 缺席、超时、输出对不上 | **fail-open**：`logger.warn` 报一次后放行 —— 这是预算闸，不是安全闸 |
 
-token 数来自真 tokenizer（`src/token-count.py` 载入 `tokenizerFile`），不是字符估算：中文约 0.49 tok/字符、英文正文约 0.22，字符数估不准。计数一次要起 Python 并载入约 20 MB 的 tokenizer（本机约 1.5–2.5 s），所以只在 `MEMORY.md` 的整文件写和可重建的编辑上花这个成本；非索引文件在 basename 预筛就返回，不启进程。
+token 数来自真 tokenizer（`src/token-count.py` 载入 `tokenizerFile`），不是字符估算：中文约 0.49 tok/字符、英文正文约 0.22，字符数估不准。**逐行计数与整段计数不是一回事**：一行 token 数管单行预算，整段 token 数是索引真正要占的上下文，tokenizer 会跨行合并，所以总量不能用逐行相加代替（本机实测同一段文本 23 vs 25）。计数一次要起 Python 并载入约 20 MB 的 tokenizer（本机约 1.5–2.5 s），所以只在 `MEMORY.md` 的整文件写和可重建的编辑上花这个成本；非索引文件在 basename 预筛就返回，不启进程；tokenizer 配置不全会直接关掉两项 token 上限，不进入这条路径。
 
 计数环境（`tokenizerPython`）只需要 `tokenizers` 一个包；升级它之前先用 `scripts/setup-tokenizer.ps1 -Check` 复验一次（换了 tokenizer 文件要一起验）。
 
 ## 模型看到什么
 
-`src/rules.js` 的 `RULES_REVISION` 现在是 3。第 2 版按 Claude Code 2.1.318 实际发出的记忆协议重写：把「该存什么」和「不该存什么」分开，每种类型给出保存时机，并单列一节讲 **怎么用**——包括用户明确说「别用记忆」时不许引用、以及回忆前要验证什么。第 3 版把索引行规范从「~150 字符」换成 token 预算：一行一个决策钩子，目标 ≤30 tok、硬上限 40 tok，细节归 note 文件；「索引上限」一节改为按行数 / 字节 / 总量 / 单行 token 四项陈述。
+记忆块是一条持久 user 消息，来源类型 `memory`，带索引正文的摘要（digest）。**索引变化时，新块以 surface replacement 顶掉旧块**（`surfaceOp: { op: 'replace', startSeq, endSeq }`）：日志里每个版本都在，回放 / 恢复 / fork 都能重建，但 `deriveMessages()` 只派生出一块，所以后续请求里不会同时出现「旧索引 + 新索引」。没有这一步时，被改掉或删掉的那条事实会继续随旧块进入每一次请求——这正是这个插件最初要修的问题。
+
+代价有两条，写在这里免得被当成 bug：替换节点保持它第一次注入的位置（通常在第 2 个节点附近），所以每次索引变化都会让该位置之后的 prompt 缓存失效；一次变化多一条日志事件。
+
+`src/rules.js` 的 `RULES_REVISION` 现在是 4。第 2 版按 Claude Code 2.1.318 实际发出的记忆协议重写：把「该存什么」和「不该存什么」分开，每种类型给出保存时机，并单列一节讲 **怎么用**——包括用户明确说「别用记忆」时不许引用、以及回忆前要验证什么。第 3 版把索引行规范从「~150 字符」换成 token 预算：一行一个决策钩子，目标 ≤30 tok、硬上限 40 tok，细节归 note 文件。第 4 版只陈述这台部署真的能测的上限：tokenizer 不可用时不再宣称 40 / 3000，启动日志同时说明原因。
 
 ````markdown
 <system-reminder>
@@ -152,12 +156,10 @@ todo list, and an approach you are still aligning with the user belongs in the p
 ## The index is capped
 
 The index is loaded into every session, so it is capped at
-200 lines / 25600 bytes / 3000 tokens overall / 40 tokens per line. This host refuses
-a write that would grow it past a size cap or leave any line over the line cap.
+200 lines / 25600 bytes / 3000 tokens overall / 40 tokens per line. This host refuses a write that would grow it past a size cap or leave any line over the line cap.
 Compact rather than append: move detail into notes, merge duplicates, archive cold
 notes, and keep each line to one short hook (30 tokens) plus its link. A whole-file
-rewrite that shrinks the index passes the size caps even while it is over them, so
-compact step by step — but a long line has to be shortened in the write that leaves it.
+rewrite that shrinks the index passes the size caps even while it is over them, so compact step by step — but a long line has to be shortened in the write that leaves it.
 
 ## Index (2 lines)
 
@@ -171,7 +173,7 @@ compact step by step — but a long line has to be shortened in the write that l
 
 **只覆盖 dsh 自己的文件工具。** 护栏认 `write` / `edit` / `str_replace_editor`；用 shell 重定向、`python -c`、MCP 文件工具或外部编辑器写索引都绕过它。这是同类护栏的通病，不是这里的缺陷——兜底是注入块里的纪律。
 
-**token 闸只判能重建结果的写入。** `write` 和带 `old_string` 的 `edit` 会按写入后的全文判定；`insert` 这类结果无法从参数重建的局部编辑放行，交给行 / 字节闸。两者都不拦非文件工具，结论与上一条相同。
+**token 闸只判能重建结果的写入。** `write`、带 `old_string` 的 `edit` / `str_replace`、以及 `insert`（`insert_line` + `new_str`，与 `str_replace_editor` 同样按行拼接）都会按写入后的全文判定；参数残缺、`insert_line` 越界这类结果重建不出来的调用放行，交给行 / 字节闸。两者都不拦非文件工具，结论与上一条相同。
 
 **单写者假设。** 同一项目开两个会话同时改索引，没有锁，可能丢更新。串行使用没问题。
 
@@ -182,6 +184,8 @@ compact step by step — but a long line has to be shortened in the write that l
 **子会话默认不注入。** 子会话为一个任务、一个范围工作，父会话的记忆不是它的上下文；`injectSubagents: true` 可改。
 
 **压缩后可能漏一步。** 压缩把旧块带走后，要等到下一个 `pre-step` 才会补回；那一步的请求不带索引。
+
+**旧会话里已经累积的多块不会被追溯清理。** 0.3.0 之前产生的会话可能已经有两块以上；新代码只替换最新那块，更早的副本夹在真实对话之间，替换它们等于改写历史，只能等下一次压缩把它们带走。
 
 ## 卸载与回滚
 
@@ -212,7 +216,7 @@ compact step by step — but a long line has to be shortened in the write that l
 node test/all.mjs
 ```
 
-75 条（Node ≥ 20，不需要 dsh 源码树；找不到 vendored Cordis 时其中 2 条集成测试自动跳过，其余 73 条照跑）：配置兜底（含 token 配置与「0 = 关闭」）、锚点选择、项目根发现、路径身份、截断边界、护栏决议表、token 闸的逐行拒绝 / 总量单调 / fail-open 决议表、注入去重与压缩后补发、协议文本的逐条断言，以及两条在 dsh 自带 Cordis 里真实挂载的集成测试：`agent/pre-step` 注入 waterfall 与 `tools/pre-execute` token 闸 waterfall（找不到 vendor 里的 Cordis 时会跳过）。
+91 条（Node ≥ 20，不需要 dsh 源码树；找不到 vendored Cordis 时其中 2 条集成测试自动跳过，其余 89 条照跑）：配置兜底（含 token 配置与「0 = 关闭」）、锚点选择、项目根发现、路径身份、截断边界（含「正好 200 行且以换行结尾不算截断」）、护栏决议表（含 `insert` 逐行判定）、token 闸的逐行拒绝 / 整段总量单调 / fail-open 决议表、生效上限的判定与启动日志、注入去重、索引变化时就地替换且日志保留全部版本、压缩后补发，以及两条在 dsh 自带 Cordis 里真实挂载的集成测试：`agent/pre-step` 提交 waterfall 与 `tools/pre-execute` token 闸 waterfall（找不到 vendor 里的 Cordis 时会跳过）。
 
 ## 许可
 

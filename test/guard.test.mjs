@@ -72,8 +72,8 @@ describe('the index cap', () => {
     assert.equal(removed, undefined)
   })
 
-  it('refuses an unlockable edit on an over-cap index and names the way out', () => {
-    const reason = guard(exec('insert', { file_path: indexPath, insert_line: 3, new_str: 'x' }))
+  it('refuses an edit it cannot measure on an over-cap index and names the way out', () => {
+    const reason = guard(exec('edit', { file_path: indexPath, new_string: 'x' }))
     assert.match(reason, /already over the memory index cap/)
     assert.match(reason, /shrinks the index always passes/)
   })
@@ -84,6 +84,61 @@ describe('the index cap', () => {
       /over the memory index cap/,
     )
     assert.equal(guard(exec('str_replace_editor', { command: 'view', path: indexPath })), undefined)
+  })
+})
+
+describe('an insert into an index that fits', () => {
+  let smallCwd
+  let smallIndex
+
+  before(() => {
+    smallCwd = join(sandbox, 'small', 'app')
+    smallIndex = join(smallCwd, '.agents', 'memory', 'MEMORY.md')
+    mkdirSync(join(smallCwd, '.agents', 'memory'), { recursive: true })
+  })
+
+  /** Write `count` lines, as an index that currently fits the cap. */
+  function seed(count) {
+    writeFileSync(smallIndex, indexOf(count))
+  }
+
+  it('allows the line that brings the index exactly to the cap', () => {
+    seed(199)
+    assert.equal(
+      guard(exec('insert', { file_path: smallIndex, insert_line: 0, new_str: '- [n](n.md) — hook' }, smallCwd)),
+      undefined,
+    )
+  })
+
+  it('refuses the insert that would leave one line over the cap', () => {
+    seed(200)
+    const reason = guard(exec('insert', { file_path: smallIndex, insert_line: 10, new_str: '- [n](n.md) — hook' }, smallCwd))
+    assert.match(reason, /over the memory index cap/)
+    assert.match(reason, /201 lines > 200/)
+  })
+
+  it('counts every line an insert adds, not just the first', () => {
+    seed(200)
+    const reason = guard(exec('insert', {
+      file_path: smallIndex, insert_line: 200, new_str: '- [x](x.md) — hook\n- [y](y.md) — hook',
+    }, smallCwd))
+    assert.match(reason, /202 lines > 200/)
+  })
+
+  it('judges str_replace_editor insert the same way', () => {
+    seed(200)
+    const reason = guard(exec('str_replace_editor', {
+      command: 'insert', path: smallIndex, insert_line: 0, new_str: '- [n](n.md) — hook',
+    }, smallCwd))
+    assert.match(reason, /over the memory index cap/)
+  })
+
+  it('treats an out-of-range insert line as a call the tool rejects, which changes nothing', () => {
+    seed(200)
+    assert.equal(
+      guard(exec('insert', { file_path: smallIndex, insert_line: 999, new_str: 'x'.repeat(30_000) }, smallCwd)),
+      undefined,
+    )
   })
 })
 

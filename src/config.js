@@ -27,10 +27,13 @@ const DEFAULT_MAX_INDEX_BYTES = 1048576
 const DEFAULT_LINE_TOKEN_CAP = 40
 /** Default cap on the whole index, in GLM tokens. 0 turns the check off. */
 const DEFAULT_TOTAL_TOKEN_CAP = 3000
-/** Default interpreter of the tokenizer environment ZCode's hooks share. */
-const DEFAULT_TOKENIZER_PYTHON = 'D:\\softwares\\conda-old\\envs\\tokenizer\\python.exe'
-/** Default local GLM-5.3 tokenizer file, the same one ZCode's hook reads. */
-const DEFAULT_TOKENIZER_FILE = 'L:\\zcode\\cost-compare\\tokenizers\\glm-5.3\\tokenizer.json'
+/**
+ * No default tokenizer: the interpreter and the model file are deployment facts, and a
+ * built-in path would be wrong on every machine but the one it was written on. A profile
+ * sets both; without them the token caps are off and the plugin says so.
+ */
+const DEFAULT_TOKENIZER_PYTHON = ''
+const DEFAULT_TOKENIZER_FILE = ''
 
 /**
  * @typedef {object} ResolvedConfig
@@ -44,8 +47,10 @@ const DEFAULT_TOKENIZER_FILE = 'L:\\zcode\\cost-compare\\tokenizers\\glm-5.3\\to
  * @property {number} maxIndexBytes - never read more than this from the index file.
  * @property {number} lineTokenCap - per-line token cap; a write leaving a line over it is refused.
  * @property {number} totalTokenCap - whole-index token cap; 0 turns the total check off.
- * @property {string} tokenizerPython - interpreter that runs the token count helper.
- * @property {string} tokenizerFile - `tokenizer.json` the helper loads.
+ * @property {string} tokenizerPython - interpreter that runs the token count helper; empty
+ *   turns the token caps off.
+ * @property {string} tokenizerFile - `tokenizer.json` the helper loads; empty turns the
+ *   token caps off.
  * @property {boolean} injectIndex - send the index with the rules, or the rules alone.
  * @property {boolean} injectSubagents - give subagent sessions the memory block too.
  * @property {boolean} createStore - create the store directory and its ignore file.
