@@ -273,8 +273,12 @@ describe('injection', () => {
 
   it('stops waiting for the tokenizer proof when the step is cancelled, and writes nothing', async () => {
     let release
+    let proofSettled = false
     const count = () => new Promise((resolve) => {
-      release = () => resolve([{ counts: [1], total: 1 }])
+      release = () => {
+        proofSettled = true
+        resolve([{ counts: [1], total: 1 }])
+      }
     })
     const tokenizerFile = join(sandbox, 'tokenizer.json')
     writeFileSync(tokenizerFile, '{}')
@@ -288,7 +292,18 @@ describe('injection', () => {
       { agent: { session }, messages: [claimed], turn: 1, step: 1, signal: controller.signal },
       async () => decision,
     )
+    // Let the listener get past `next()` and into the proof wait, so the cancellation
+    // exercises that wait rather than the "already cancelled" fast path.
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(proofSettled, false, 'the step is waiting on a proof that has not settled')
+
     controller.abort()
+    const settled = await Promise.race([
+      pending.then(() => 'ended'),
+      new Promise((resolve) => setTimeout(() => resolve('still waiting'), 1000)),
+    ])
+    assert.equal(settled, 'ended', 'the step ends on cancellation, not on the proof')
+    assert.equal(proofSettled, false, 'the shared proof keeps running for other sessions')
     assert.deepEqual(await pending, decision)
     assert.equal(session.events.length, 0, 'a cancelled step writes no memory event')
     release()
