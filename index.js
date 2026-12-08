@@ -60,9 +60,11 @@ const IGNORE_FILE = [
  * Mount the plugin.
  * @param {import('@deepseek-ai/cordis').Context} ctx - plugin context.
  * @param {unknown} config - row config from cordis.yml; see README.md.
+ * @param {{ count?: import('./src/tokenizer.js').TokenCounter }} [deps] - tokenizer
+ *   counter override, for tests that must not start a process.
  * @returns {void}
  */
-export function apply(ctx, config) {
+export function apply(ctx, config, deps = {}) {
   const resolved = resolveConfig(config)
   if (!resolved.enabled) return
 
@@ -89,9 +91,9 @@ export function apply(ctx, config) {
   // process.
   const limits = effectiveTokenLimits(resolved)
   const gateConfig = { ...resolved }
-  const tokenGate = createTokenGate(gateConfig, services, tokenWarnings(ctx))
+  const tokenGate = createTokenGate(gateConfig, services, tokenWarnings(ctx), deps)
   const verified = limits.lineTokenCap > 0 || limits.totalTokenCap > 0
-    ? verifyTokenizer(resolved, limits, gateConfig).then(() => reportLimits(ctx, resolved, limits))
+    ? verifyTokenizer(resolved, limits, gateConfig, deps.count).then(() => reportLimits(ctx, resolved, limits))
     : Promise.resolve(reportLimits(ctx, resolved, limits))
   ctx.on('tools/pre-execute', async (exec, next) => {
     const decision = await next()
@@ -110,12 +112,40 @@ export function apply(ctx, config) {
     if (payload?.step === 1 && decision.messages.length === 0) return decision
     if (payload?.signal?.aborted === true) return decision
     try {
-      await verified
+      await untilSettled(verified, payload?.signal)
+      // The wait ends on either event, so the signal decides again before anything is
+      // written: a cancelled step opens no turn and must leave no memory event behind.
+      if (payload?.signal?.aborted === true) return decision
       publishMemory(payload.agent, resolved, services, limits, { turn: payload.turn, step: payload.step })
     } catch (error) {
       reportOnce(ctx, error)
     }
     return decision
+  })
+}
+
+/**
+ * Await the process-wide tokenizer proof, but stop waiting when this step is cancelled.
+ *
+ * The proof is shared by every session, so a cancelled step must not abort it — the next
+ * step would only wait again. It must also not keep the turn open: a cancellation that has
+ * to wait for a slow interpreter is not a cancellation, and the publish that follows would
+ * land in a turn that never opens.
+ *
+ * @param {Promise<unknown>} promise - shared work.
+ * @param {AbortSignal | undefined} signal - this step's cancellation signal.
+ * @returns {Promise<void>} resolves when the work settles or the step is cancelled.
+ */
+function untilSettled(promise, signal) {
+  if (signal === undefined) return promise.then(() => undefined)
+  if (signal.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const settle = () => {
+      signal.removeEventListener('abort', settle)
+      resolve()
+    }
+    signal.addEventListener('abort', settle, { once: true })
+    promise.then(settle, settle)
   })
 }
 

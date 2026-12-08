@@ -24,9 +24,10 @@ before(() => {
 /**
  * Mount the plugin against a stand-in Cordis context.
  * @param {unknown} config - row config.
- * @returns {{ guards: Function[], listeners: Map<string, Function> }} captured registrations.
+ * @param {object} [deps] - tokenizer counter override.
+ * @returns {{ guards: Function[], listeners: Map<string, Function>, logs: string[] }} captured registrations.
  */
-function mount(config) {
+function mount(config, deps) {
   const guards = []
   const listeners = new Map()
   const logs = []
@@ -57,7 +58,7 @@ function mount(config) {
       return () => {}
     },
   }
-  apply(ctx, config)
+  apply(ctx, config, deps)
   return { guards, listeners, logs }
 }
 
@@ -268,6 +269,40 @@ describe('injection', () => {
     const session = fakeSession(cwd)
     await step(listeners.get('agent/pre-step'), session, [])
     assert.equal(session.events.length, 0)
+  })
+
+  it('stops waiting for the tokenizer proof when the step is cancelled, and writes nothing', async () => {
+    let release
+    const count = () => new Promise((resolve) => {
+      release = () => resolve([{ counts: [1], total: 1 }])
+    })
+    const tokenizerFile = join(sandbox, 'tokenizer.json')
+    writeFileSync(tokenizerFile, '{}')
+    const { listeners } = mount({ tokenizerPython: process.execPath, tokenizerFile }, { count })
+
+    const session = fakeSession(cwd)
+    const controller = new AbortController()
+    const claimed = { role: 'user', content: [], source: { kind: 'user' } }
+    const decision = { kind: 'enter', messages: [claimed] }
+    const pending = listeners.get('agent/pre-step')(
+      { agent: { session }, messages: [claimed], turn: 1, step: 1, signal: controller.signal },
+      async () => decision,
+    )
+    controller.abort()
+    assert.deepEqual(await pending, decision)
+    assert.equal(session.events.length, 0, 'a cancelled step writes no memory event')
+    release()
+  })
+
+  it('writes the block once the tokenizer proof succeeds', async () => {
+    const tokenizerFile = join(sandbox, 'tokenizer.json')
+    writeFileSync(tokenizerFile, '{}')
+    const { listeners } = mount({ tokenizerPython: process.execPath, tokenizerFile }, {
+      count: async () => [{ counts: [1], total: 1 }],
+    })
+    const session = fakeSession(cwd)
+    await step(listeners.get('agent/pre-step'), session)
+    assert.equal(memoryBlocks(session).length, 1)
   })
 
   it('reports at mount the caps it can enforce, and why a token cap is off', () => {

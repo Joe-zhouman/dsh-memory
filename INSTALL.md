@@ -125,7 +125,7 @@ bundle 已经插入了 `id: memory` 行，要改的是配置：在 profile 的 `
 
 - 本仓库更新后：在 profile 目录重跑 `pnpm install`，或 `install.ps1 -ForceInstall`。
 - 之后完全重启宿主。web profile 刷新页面即可，但**首次登记新插件必须重启宿主**。
-- 版本看 `package.json` 的 `version`；行为变化见 commit 历史。当前 `0.3.1`，测试套件 95 条。
+- 版本看 `package.json` 的 `version`；行为变化见 commit 历史。当前 `0.3.2`，测试套件 97 条。
 
 ## 6. 卸载与回滚
 

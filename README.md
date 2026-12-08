@@ -105,6 +105,8 @@ token 数来自真 tokenizer（`src/token-count.py` 载入 `tokenizerFile`），
 
 **启用与否由一次真实计数决定，不由路径存在决定。** 启动时插件会拿一段极短文本跑一次 `token-count.py`：解释器缺 `tokenizers`、文件下载不全、JSON 损坏，都会让这次计数失败，于是两项 token 上限关闭、启动日志写出原因，注入文本也不再宣称它们。路径都在但计数失败是最坏的一种情况——模型被告知有预算，而每次写入都 fail-open 放行。
 
+探测是进程级的，跨会话共享。等待它的那一步如果被取消，就立刻放弃等待并且不写记忆块：取消的回合不会打开 step，也不发请求，往里补一条记忆事件只是噪音。探测本身继续跑，供后续步骤和其他会话复用。
+
 ## 模型看到什么
 
 记忆块是一条持久 user 消息，来源类型 `memory`，带索引正文的摘要（digest）。**索引变化时，新块以 surface replacement 顶掉旧块**（`surfaceOp: { op: 'replace', startSeq, endSeq }`）：日志里每个版本都在，回放 / 恢复 / fork 都能重建，但 `deriveMessages()` 只派生出一块，所以后续请求里不会同时出现「旧索引 + 新索引」。没有这一步时，被改掉或删掉的那条事实会继续随旧块进入每一次请求。
@@ -218,7 +220,7 @@ rewrite that shrinks the index passes the size caps even while it is over them, 
 node test/all.mjs
 ```
 
-95 条（Node ≥ 20，不需要 dsh 源码树；找不到 vendored Cordis 时其中 2 条集成测试自动跳过，其余 93 条照跑）：配置兜底（含 token 配置与「0 = 关闭」）、锚点选择、项目根发现、路径身份、截断边界（含「正好 200 行且以换行结尾不算截断」）、护栏决议表（含 `insert` 逐行判定）、token 闸的逐行拒绝 / 整段总量单调 / fail-open 决议表、生效上限与一次真实计数的验证、注入去重、索引变化时就地替换、工具续跑步的刷新、多块会话的退休且保留对话、压缩后补发，以及两条在 dsh 自带 Cordis 里真实挂载的集成测试：`agent/pre-step` 提交 waterfall 与 `tools/pre-execute` token 闸 waterfall（找不到 vendor 里的 Cordis 时会跳过）。
+97 条（Node ≥ 20，不需要 dsh 源码树；找不到 vendored Cordis 时其中 2 条集成测试自动跳过，其余 95 条照跑）：配置兜底（含 token 配置与「0 = 关闭」）、锚点选择、项目根发现、路径身份、截断边界（含「正好 200 行且以换行结尾不算截断」）、护栏决议表（含 `insert` 逐行判定）、token 闸的逐行拒绝 / 整段总量单调 / fail-open 决议表、生效上限与一次真实计数的验证、探测期间取消不留事件、注入去重、索引变化时就地替换、工具续跑步的刷新、多块会话的退休且保留对话、压缩后补发，以及两条在 dsh 自带 Cordis 里真实挂载的集成测试：`agent/pre-step` 提交 waterfall 与 `tools/pre-execute` token 闸 waterfall（找不到 vendor 里的 Cordis 时会跳过）。
 
 ## 许可
 
