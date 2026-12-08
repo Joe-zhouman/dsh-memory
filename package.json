@@ -1,6 +1,6 @@
 {
   "name": "dsh-memory",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "Per-workspace file-based long-term memory for DeepSeek Harness: one markdown store at <workdir>/.agents/memory (or the checkout root with anchor: project), injected into each session as a message, with the index caps (lines, bytes, total tokens, per-line tokens) enforced by a write guard plus a tokenizer-backed pre-execute gate.",

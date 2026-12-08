@@ -175,6 +175,18 @@ rewrite that shrinks the index passes the size caps even while it is over them, 
 </system-reminder>
 ````
 
+## 体检脚本
+
+`scripts/lint-memory.mjs` 不需要模型、不需要 tokenizer，只报告文件系统能回答的事：索引行指向不存在的笔记、笔记没进索引、索引行不是 `- [标题](文件.md) — 钩子` 的形状、frontmatter 缺字段或类型不在四种之内、`name` 与文件名不一致、笔记里断言的绝对路径已不存在、两个库持有同名但内容不同的笔记、以及长时间没更新的条目。
+
+```sh
+node scripts/lint-memory.mjs                                    # <cwd>/.agents/memory
+node scripts/lint-memory.mjs --roots a/.agents/memory,b/.agents/memory
+node scripts/lint-memory.mjs --days 90 --json
+```
+
+它回答不了「这条现在还成立吗」——那要去看笔记背后的证据，仍然是一次判断，也是下面 dream 类维护任务唯一不能省的部分。
+
 ## 已知边界
 
 **只覆盖 dsh 自己的文件工具。** 护栏认 `write` / `edit` / `str_replace_editor`；用 shell 重定向、`python -c`、MCP 文件工具或外部编辑器写索引都绕过它。这是同类护栏的通病，不是这里的缺陷——兜底是注入块里的纪律。
